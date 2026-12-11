@@ -6,20 +6,27 @@ Ericsson P1i ([se_p1i_linux](https://github.com/illantalex/se_p1i_linux)) but no
 - **Status bar**, always on screen: clock, Wi-Fi (network name and signal), USB network or
   cellular modem, battery (level, charging).
 - **Launcher** below it: a list of entries from a config file, chosen with the arrow keys or
-  a jog dial and Enter, or with their digit key.
+  a jog dial and Enter, with their digit key, or by touch.
 - **Terminal view**: an entry's command (or a login shell) runs on a pseudo-terminal under
-  the status bar; full-screen programs such as `htop` or `nano` work. When it exits, the
-  launcher comes back.
+  the status bar; full-screen programs such as `htop` or `nano` work. A row of soft keys
+  under it gives what a phone keypad lacks: Esc, Tab, Ctrl (for the next key), arrows and
+  Home. Dragging scrolls back through the output (500 lines); a key returns to the bottom.
+- **Several programs**: a tap on the status bar (or Home) goes back to the launcher and
+  leaves the program running, marked with a green dot; choosing its entry again resumes it.
+  When a program exits, its entry starts it afresh.
 
-On the P1i's 240x320 display the terminal is 40 columns by 25 rows (6x12 font).
+On the P1i's 240x320 display the terminal is 40 columns by 23 rows (6x12 font).
 
 ## How it works
 
 fbshell runs on a virtual console. It switches the console to graphics mode, so the kernel
 draws no text over it, and draws everything itself on `/dev/fb0` (16, 24 or 32 bits per
 pixel). Keys are read from the console, so anything that types into it works: a keyboard,
-or a daemon that maps a phone keypad (on the P1i, `p1ikbd`). Terminal output goes through
-the [vt100](https://crates.io/crates/vt100) parser.
+or a daemon that maps a phone keypad (on the P1i, `p1ikbd`). Touches come from the first
+evdev device with absolute X/Y and `BTN_TOUCH`, its reported range mapped to the screen, and
+only count while fbshell's console is in front. Terminal output goes through the
+[vt100](https://crates.io/crates/vt100) parser; arrow keys are sent in the application form
+when a program asks for it.
 
 Where the status comes from:
 

@@ -1,5 +1,7 @@
 //! fbshell -- a small text UI for phones running Linux: a status bar (clock, connectivity,
-//! battery) above a launcher, whose entries run in a terminal view under the bar.
+//! battery) above a launcher, whose entries run in a terminal view under the bar, with a row
+//! of soft keys below it. A tap on the status bar (or Home) goes back to the launcher and
+//! leaves the program running; choosing its entry again resumes it.
 //!
 //! Runs on a virtual console (e.g. from getty instead of a shell, or `openvt -s -w fbshell`):
 //! it switches the console to graphics mode, draws on the framebuffer itself and reads keys
@@ -11,6 +13,7 @@
 mod canvas;
 mod fb;
 mod launcher;
+mod softkeys;
 mod status;
 mod term;
 mod touch;
@@ -18,12 +21,13 @@ mod touch;
 use canvas::Canvas;
 use fb::Framebuffer;
 use launcher::{Action, Launcher};
+use softkeys::{SoftKey, SoftKeys, KEYS_H};
 use status::{Status, BAR_H};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use term::{Session, CELL_H, CELL_W};
-use touch::Touchscreen;
+use touch::{Touch, Touchscreen};
 
 const KDSETMODE: libc::c_ulong = 0x4b3a;
 const KD_TEXT: libc::c_int = 0;
@@ -103,30 +107,164 @@ impl Drop for Console {
     }
 }
 
+/// A program started from the launcher.
+struct Running {
+    entry: usize,
+    session: Session,
+}
+
+/// What a finger that is down started on.
+#[derive(Clone, Copy)]
+enum Grab {
+    Bar,
+    Key(SoftKey),
+    /// a drag in the terminal: where it started and the scrollback then
+    Scroll { y: i32, from: usize },
+    Launcher,
+}
+
 struct App {
     fb: Framebuffer,
     canvas: Canvas,
     status: Status,
     launcher: Launcher,
-    session: Option<Session>,
+    keys: SoftKeys,
+    running: Vec<Running>,
+    /// index into `running` of the program on screen; None: the launcher
+    view: Option<usize>,
+    grab: Option<Grab>,
     rows: u16,
     cols: u16,
+    quit: bool,
 }
 
 impl App {
-    fn start(&mut self, action: Action) -> bool {
+    /// Show an entry's program, starting it unless it is still running.
+    fn choose(&mut self, entry: usize) {
+        if let Some(i) = self.running.iter().position(|r| r.entry == entry) {
+            self.view = Some(i);
+            return;
+        }
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-        let argv: Vec<String> = match action {
-            Action::Exit => return false,
+        let argv: Vec<String> = match self.launcher.entries[entry].action.clone() {
+            Action::Exit => {
+                self.quit = true;
+                return;
+            }
             Action::Terminal => vec![shell, "-l".to_string()],
             Action::Command(cmd) => vec!["/bin/sh".to_string(), "-c".to_string(), cmd],
         };
         let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
         match Session::spawn(&argv, self.rows, self.cols) {
-            Ok(s) => self.session = Some(s),
+            Ok(session) => {
+                self.running.push(Running { entry, session });
+                self.view = Some(self.running.len() - 1);
+            }
             Err(e) => eprintln!("fbshell: {}: {e}", argv[0]),
         }
-        true
+    }
+
+    fn session(&mut self) -> Option<&mut Session> {
+        self.view.map(|i| &mut self.running[i].session)
+    }
+
+    /// Typed input for the program on screen (Ctrl latch, cursor key mode, back to the
+    /// live screen) or the launcher.
+    fn typed(&mut self, input: &[u8]) {
+        let ctrl = std::mem::take(&mut self.keys.ctrl);
+        let Some(s) = self.session() else {
+            if let Some(entry) = self.launcher.input(input) {
+                self.choose(entry);
+            }
+            return;
+        };
+        let mut bytes = if ctrl { softkeys::ctrl(input) } else { input.to_vec() };
+        if s.app_cursor() {
+            bytes = softkeys::app_cursor_keys(&bytes);
+        }
+        s.set_scrollback(0);
+        s.send(&bytes);
+    }
+
+    fn soft_key(&mut self, key: SoftKey) {
+        match key {
+            SoftKey::Home => self.view = None,
+            SoftKey::Ctrl => self.keys.ctrl = !self.keys.ctrl,
+            _ => {
+                if let Some(s) = self.session() {
+                    let bytes = SoftKeys::bytes(key, s.app_cursor());
+                    s.set_scrollback(0);
+                    s.send(bytes);
+                }
+            }
+        }
+    }
+
+    fn touch(&mut self, t: Touch) {
+        let (x, y) = match t {
+            Touch::Down(x, y) | Touch::Move(x, y) | Touch::Up(x, y) => (x, y),
+        };
+        if let Touch::Down(..) = t {
+            self.grab = Some(if y < BAR_H as i32 {
+                Grab::Bar
+            } else if self.view.is_none() {
+                Grab::Launcher
+            } else if let Some(k) = self.keys.key_at(x, y) {
+                Grab::Key(k)
+            } else {
+                let from = self.session().map_or(0, |s| s.scrollback());
+                Grab::Scroll { y, from }
+            });
+        }
+        let Some(grab) = self.grab else { return };
+        let up = matches!(t, Touch::Up(..));
+        match grab {
+            Grab::Bar => {
+                if up && y < BAR_H as i32 {
+                    self.view = None;
+                }
+            }
+            Grab::Launcher => {
+                if let Some(entry) = self.launcher.touch(t) {
+                    self.choose(entry);
+                }
+            }
+            Grab::Key(k) => {
+                let on_key = self.keys.key_at(x, y) == Some(k);
+                self.keys.pressed = (on_key && !up).then_some(k);
+                if up && on_key {
+                    self.soft_key(k);
+                }
+            }
+            Grab::Scroll { y: y0, from } => {
+                // dragging down shows older lines
+                let lines = (from as i32 + (y - y0) / CELL_H as i32).max(0) as usize;
+                if let Some(s) = self.session() {
+                    s.set_scrollback(lines);
+                }
+            }
+        }
+        if up {
+            self.grab = None;
+            self.keys.pressed = None;
+        }
+    }
+
+    /// Take the programs' output; drop those that have exited.
+    fn pump(&mut self, ready: &[bool]) {
+        let mut i = 0;
+        for &r in ready {
+            if r && !self.running[i].session.pump() {
+                self.running.remove(i);
+                self.view = match self.view {
+                    Some(v) if v == i => None,
+                    Some(v) if v > i => Some(v - 1),
+                    v => v,
+                };
+                continue;
+            }
+            i += 1;
+        }
     }
 
     fn draw(&mut self, bar_only: bool) {
@@ -135,9 +273,17 @@ impl App {
             self.fb.present(&self.canvas, 0, BAR_H);
             return;
         }
-        match &self.session {
-            Some(s) => s.draw(&mut self.canvas, BAR_H as i32),
-            None => self.launcher.draw(&mut self.canvas, BAR_H as i32),
+        match self.view {
+            Some(i) => {
+                let top = self.keys.top();
+                self.canvas.fill(0, BAR_H as i32, self.canvas.w as i32, top - BAR_H as i32, 0);
+                self.running[i].session.draw(&mut self.canvas, BAR_H as i32);
+                self.keys.draw(&mut self.canvas);
+            }
+            None => {
+                let running: Vec<usize> = self.running.iter().map(|r| r.entry).collect();
+                self.launcher.draw(&mut self.canvas, BAR_H as i32, &running);
+            }
         }
         let h = self.canvas.h;
         self.fb.present(&self.canvas, 0, h);
@@ -164,9 +310,13 @@ fn main() -> io::Result<()> {
         canvas: Canvas::new(w, h),
         status: Status::read(),
         launcher: Launcher::new(launcher::load()),
-        session: None,
-        rows: ((h - BAR_H) / CELL_H) as u16,
+        keys: SoftKeys::new(w, h),
+        running: Vec::new(),
+        view: None,
+        grab: None,
+        rows: ((h - BAR_H - KEYS_H) / CELL_H) as u16,
         cols: (w / CELL_W) as u16,
+        quit: false,
     };
     let console = Console::take();
     let vt = our_vt();
@@ -176,7 +326,7 @@ fn main() -> io::Result<()> {
     let mut last_frame = Instant::now() - FRAME_MIN;
     let mut dirty = true;
     let mut buf = [0u8; 1024];
-    while !QUIT.load(Ordering::Relaxed) {
+    while !QUIT.load(Ordering::Relaxed) && !app.quit {
         let now = Instant::now();
         if dirty && now >= last_frame + FRAME_MIN {
             app.draw(false);
@@ -189,55 +339,41 @@ fn main() -> io::Result<()> {
         }
         let timeout = wake.saturating_duration_since(Instant::now()).as_millis() as i32;
 
-        // stdin, the touchscreen (or -1: ignored by poll), the session
+        // stdin, the touchscreen (or -1: ignored by poll), the programs
         let mut fds = vec![
             libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: touch.as_ref().map_or(-1, Touchscreen::fd), events: libc::POLLIN, revents: 0 },
         ];
-        if let Some(s) = &app.session {
-            fds.push(libc::pollfd { fd: s.fd(), events: libc::POLLIN, revents: 0 });
+        for r in &app.running {
+            fds.push(libc::pollfd { fd: r.session.fd(), events: libc::POLLIN, revents: 0 });
         }
         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if n < 0 {
             continue; // EINTR (a signal)
         }
 
+        let ready: Vec<bool> = fds[2..].iter().map(|f| f.revents != 0).collect();
+        if ready.iter().any(|&r| r) {
+            let shown = app.view.map(|v| ready[v]).unwrap_or(false);
+            let before = app.running.len();
+            app.pump(&ready);
+            // only output on screen (or a program gone) needs a redraw
+            dirty |= shown || app.running.len() != before;
+        }
         if fds[1].revents != 0 {
             let touches = touch.as_mut().map(Touchscreen::read).unwrap_or_default();
-            if app.session.is_none() && in_front(vt) {
+            if in_front(vt) {
                 for t in touches {
-                    if let Some(action) = app.launcher.touch(t) {
-                        if !app.start(action) {
-                            QUIT.store(true, Ordering::Relaxed);
-                        }
-                        break;
-                    }
+                    app.touch(t);
                 }
                 dirty = true;
             }
         }
-        if fds.len() > 2 && fds[2].revents != 0 {
-            let alive = app.session.as_mut().map_or(false, Session::pump);
-            if !alive {
-                app.session = None;
-            }
-            dirty = true;
-        }
         if fds[0].revents & libc::POLLIN != 0 {
             let n = unsafe { libc::read(0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if n > 0 {
-                let input = &buf[..n as usize];
-                match &mut app.session {
-                    Some(s) => s.send(input),
-                    None => {
-                        if let Some(action) = app.launcher.input(input) {
-                            if !app.start(action) {
-                                break;
-                            }
-                        }
-                        dirty = true;
-                    }
-                }
+                app.typed(&buf[..n as usize]);
+                dirty = true;
             }
         } else if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
             break; // the console went away
@@ -255,7 +391,7 @@ fn main() -> io::Result<()> {
         }
     }
 
-    app.session = None;
+    app.running.clear();
     // leave a black screen for the console to redraw on
     app.canvas.fill(0, 0, w as i32, h as i32, 0);
     app.fb.present(&app.canvas, 0, h);

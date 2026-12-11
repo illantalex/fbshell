@@ -11,6 +11,7 @@ use std::ptr;
 
 pub const CELL_W: usize = 6;
 pub const CELL_H: usize = 12;
+const SCROLLBACK: usize = 500;
 
 const DEFAULT_FG: u32 = 0xd8d8d8;
 const DEFAULT_BG: u32 = 0x000000;
@@ -101,7 +102,7 @@ impl Session {
         Ok(Session {
             master: unsafe { File::from_raw_fd(master) },
             pid,
-            parser: vt100::Parser::new(rows, cols, 0),
+            parser: vt100::Parser::new(rows, cols, SCROLLBACK),
             rows,
             cols,
         })
@@ -127,6 +128,20 @@ impl Session {
 
     pub fn send(&mut self, input: &[u8]) {
         let _ = self.master.write_all(input);
+    }
+
+    /// The program asked for application cursor keys (ESC O A instead of ESC [ A).
+    pub fn app_cursor(&self) -> bool {
+        self.parser.screen().application_cursor()
+    }
+
+    /// Lines scrolled back from the bottom (0: the live screen).
+    pub fn scrollback(&self) -> usize {
+        self.parser.screen().scrollback()
+    }
+
+    pub fn set_scrollback(&mut self, lines: usize) {
+        self.parser.set_scrollback(lines);
     }
 
     pub fn draw(&self, c: &mut Canvas, y0: i32) {
@@ -157,7 +172,7 @@ impl Session {
                 }
             }
         }
-        if !screen.hide_cursor() {
+        if !screen.hide_cursor() && screen.scrollback() == 0 {
             let (row, col) = screen.cursor_position();
             let x = (col as usize * CELL_W) as i32;
             let y = y0 + (row as usize * CELL_H) as i32;

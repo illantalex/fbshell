@@ -27,6 +27,7 @@ const FG: u32 = 0xe8e8e8;
 const SEL_BG: u32 = 0x2f6fbf;
 const PRESSED_BG: u32 = 0x5a96e0;
 const DIM: u32 = 0x6c7380;
+const RUNNING: u32 = 0x58c46a;
 
 fn parse(text: &str) -> Vec<Entry> {
     text.lines()
@@ -121,8 +122,8 @@ impl Launcher {
         (i < self.entries.len()).then_some(i)
     }
 
-    /// Touch: the entry under the finger is selected, and started when it is lifted there.
-    pub fn touch(&mut self, t: Touch) -> Option<Action> {
+    /// Touch: the entry under the finger is selected, and chosen when it is lifted there.
+    pub fn touch(&mut self, t: Touch) -> Option<usize> {
         match t {
             Touch::Down(_, y) | Touch::Move(_, y) => {
                 self.pressed = self.entry_at(y);
@@ -132,23 +133,23 @@ impl Launcher {
                 None
             }
             Touch::Up(_, y) => match (self.pressed.take(), self.entry_at(y)) {
-                (Some(a), Some(b)) if a == b => Some(self.entries[a].action.clone()),
+                (Some(a), Some(b)) if a == b => Some(a),
                 _ => None,
             },
         }
     }
 
-    /// Handle keys; returns the action of an entry that was started.
-    pub fn input(&mut self, input: &[u8]) -> Option<Action> {
+    /// Handle keys; returns the entry that was chosen.
+    pub fn input(&mut self, input: &[u8]) -> Option<usize> {
         let n = self.entries.len();
         for key in keys(input) {
             match key {
                 Key::Up => self.sel = (self.sel + n - 1) % n,
                 Key::Down => self.sel = (self.sel + 1) % n,
-                Key::Enter => return Some(self.entries[self.sel].action.clone()),
+                Key::Enter => return Some(self.sel),
                 Key::Digit(d) if d < n => {
                     self.sel = d;
-                    return Some(self.entries[d].action.clone());
+                    return Some(d);
                 }
                 Key::Digit(_) => {}
             }
@@ -156,7 +157,8 @@ impl Launcher {
         None
     }
 
-    pub fn draw(&mut self, c: &mut Canvas, y0: i32) {
+    /// `running`: entries whose program is still running (marked, chosen to resume it).
+    pub fn draw(&mut self, c: &mut Canvas, y0: i32, running: &[usize]) {
         let font = &FONT_6X12;
         let w = c.w as i32;
         self.y0 = y0;
@@ -179,6 +181,9 @@ impl Launcher {
                 c.text(10, ty, &(i + 1).to_string(), font, if selected { FG } else { DIM }, None);
             }
             c.text(26, ty, &e.name, font, FG, None);
+            if running.contains(&i) {
+                c.fill(w - 18, y + (ROW_H - 2) / 2 - 3, 6, 6, RUNNING);
+            }
         }
     }
 }
