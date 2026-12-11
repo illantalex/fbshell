@@ -11,7 +11,7 @@ libc = "0.2"
 vt100 = "0.15"
 
 [workspace]
-members = ["sdk", "apps/flashlight", "apps/radio", "apps/music", "apps/settings"]
+members = ["sdk", "apps/flashlight", "apps/radio", "apps/music", "apps/settings", "apps/power"]
 
 [profile.release]
 opt-level = 3

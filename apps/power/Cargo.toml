@@ -1,0 +1,9 @@
+[package]
+name = "fbshell-power"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+fbshell-sdk = { path = "../../sdk" }
+libc = "0.2"

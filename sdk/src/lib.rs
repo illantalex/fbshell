@@ -7,7 +7,7 @@
 //! - [`ui`]: a cell screen with immediate-mode widgets (buttons, toggles, sliders, lists,
 //!   text fields, big digits) driven by the keypad, a jog dial or touch;
 //! - [`device`]: the phone's hardware through standard Linux interfaces (backlight and LEDs,
-//!   ALSA mixer, V4L2 FM tuner, Wi-Fi through wpa_supplicant, time zone).
+//!   ALSA mixer, V4L2 FM tuner, Wi-Fi through wpa_supplicant, time zone, power and kexec).
 //!
 //! Add the app to fbshell's launcher.conf (`My app = /usr/local/bin/my-app`).
 

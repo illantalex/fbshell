@@ -2,6 +2,7 @@
 //! wpa_supplicant), so that apps work on any phone that has the hardware.
 
 pub mod mixer;
+pub mod power;
 pub mod radio;
 pub mod sysfs;
 pub mod timezone;

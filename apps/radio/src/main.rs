@@ -5,13 +5,15 @@
 //! Symbian's FM radio playing), it is switched to FM while the app runs; without one the
 //! tuner's audio needs its own path to the speaker or headphones.
 
-use fbshell_sdk::device::{mixer, radio::Radio};
+use fbshell_sdk::device::mixer::{self, Kind};
+use fbshell_sdk::device::radio::Radio;
 use fbshell_sdk::ui::{App, Flow, Frame, Rect};
 use std::fs;
 use std::time::Duration;
 
 const DEVICE: &str = "/dev/radio0";
 const SOURCE: &str = "Audio Source";
+const ROUTE: &str = "Playback Route";
 
 fn config() -> String {
     format!("{}/.config/fbshell/radio", std::env::var("HOME").unwrap_or_else(|_| "/root".into()))
@@ -31,6 +33,7 @@ fn main() -> std::io::Result<()> {
         }
     }
     let mut volume: i64 = 15;
+    let mut route = mixer::find(0, ROUTE);
     let mut seeking: Option<bool> = None;
     let mut freq = radio.as_ref().ok().and_then(|r| r.frequency().ok()).unwrap_or(0.0);
     let mut signal = radio.as_ref().map(|r| r.signal()).unwrap_or_default();
@@ -61,19 +64,19 @@ fn main() -> std::io::Result<()> {
 
         // signal: ten steps
         let bars = (signal.strength as usize + 5) / 10;
-        f.label(4, 9, "Signal", t.dim);
-        f.label(11, 9, &format!("{}{}", "|".repeat(bars), ".".repeat(10 - bars)), t.good);
-        f.label(23, 9, if signal.stereo { "stereo" } else { "mono" }, t.dim);
+        f.label(4, 7, "Signal", t.dim);
+        f.label(11, 7, &format!("{}{}", "|".repeat(bars), ".".repeat(10 - bars)), t.good);
+        f.label(23, 7, if signal.stereo { "stereo" } else { "mono" }, t.dim);
 
         let mut retune = None;
-        let row = Rect::new(2, 11, 36, 3).columns(2, 2);
+        let row = Rect::new(2, 9, 36, 3).columns(2, 2);
         if f.button(row[0], "<< Seek") {
             seeking = Some(false);
         }
         if f.button(row[1], "Seek >>") {
             seeking = Some(true);
         }
-        let row = Rect::new(2, 15, 36, 3).columns(2, 2);
+        let row = Rect::new(2, 13, 36, 3).columns(2, 2);
         if f.button(row[0], "- 0.1") {
             retune = Some(freq - 0.1);
         }
@@ -86,15 +89,26 @@ fn main() -> std::io::Result<()> {
             let _ = fs::create_dir_all(config().rsplit_once('/').unwrap().0);
             let _ = fs::write(config(), format!("{freq:.2}\n"));
         }
-        f.label(2, 19, "Volume", t.dim);
-        if f.slider(Rect::new(9, 19, 29, 1), &mut volume, 0, 15) {
+        f.label(2, 17, "Volume", t.dim);
+        if f.slider(Rect::new(9, 17, 29, 1), &mut volume, 0, 15) {
             let _ = r.set_volume(volume as i32);
         }
+        // output: the card's route control (Speaker / Headphones on the P1i)
+        if let Some(rc) = &mut route {
+            if let Kind::Enumerated { items } = rc.kind.clone() {
+                let cols = Rect::new(2, 19, 36, 2).columns(items.len().max(1) as u16, 2);
+                for (i, (name, rect)) in items.iter().zip(cols).enumerate() {
+                    if f.toggle(rect, name, rc.value == i as i64) && mixer::set(0, ROUTE, name).is_ok() {
+                        rc.value = i as i64;
+                    }
+                }
+            }
+        }
         if seeking.is_some() {
-            f.label_centered(Rect::new(0, 21, 40, 1), "Seeking...", t.fg);
+            f.label_centered(Rect::new(0, 22, 40, 1), "Seeking...", t.fg);
             f.request_frame();
         } else if !has_source {
-            f.label_centered(Rect::new(0, 21, 40, 1), "no FM audio path on this card", t.dim);
+            f.label_centered(Rect::new(0, 22, 40, 1), "no FM audio path on this card", t.dim);
         }
         Flow::Continue
     })?;
