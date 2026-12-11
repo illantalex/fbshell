@@ -1,0 +1,17 @@
+[package]
+name = "fbshell"
+version = "0.1.0"
+edition = "2021"
+description = "A small text UI for phones running Linux: status bar, launcher and terminal on the framebuffer"
+license = "MIT"
+
+[dependencies]
+embedded-graphics = "0.8"
+libc = "0.2"
+vt100 = "0.15"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

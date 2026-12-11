@@ -1,0 +1,64 @@
+# fbshell
+
+A small text UI for phones that run Linux on a framebuffer console, written for the Sony
+Ericsson P1i ([se_p1i_linux](https://github.com/illantalex/se_p1i_linux)) but not tied to it.
+
+- **Status bar**, always on screen: clock, Wi-Fi (network name and signal), USB network or
+  cellular modem, battery (level, charging).
+- **Launcher** below it: a list of entries from a config file, chosen with the arrow keys or
+  a jog dial and Enter, or with their digit key.
+- **Terminal view**: an entry's command (or a login shell) runs on a pseudo-terminal under
+  the status bar; full-screen programs such as `htop` or `nano` work. When it exits, the
+  launcher comes back.
+
+On the P1i's 240x320 display the terminal is 40 columns by 25 rows (6x12 font).
+
+## How it works
+
+fbshell runs on a virtual console. It switches the console to graphics mode, so the kernel
+draws no text over it, and draws everything itself on `/dev/fb0` (16, 24 or 32 bits per
+pixel). Keys are read from the console, so anything that types into it works: a keyboard,
+or a daemon that maps a phone keypad (on the P1i, `p1ikbd`). Terminal output goes through
+the [vt100](https://crates.io/crates/vt100) parser.
+
+Where the status comes from:
+
+| Item | Source |
+|---|---|
+| Clock | local time (`/etc/localtime`) |
+| Battery | `/sys/class/power_supply/*` (type `Battery`); on the P1i `/run/p1i-battery` from `p1ibat` |
+| Wi-Fi | a network interface with `phy80211`; name and signal from wpa_supplicant's control socket |
+| USB / LTE | `LTE` for an interface bound to a modem driver (`rndis_host`, `cdc_ether`, `cdc_ncm`, `cdc_mbim`, `qmi_wwan`), `USB` for `usb*` (a USB network to a PC); grey while down |
+
+## Building
+
+Only Docker is needed; `build.sh` builds a Rust image with the ARMv5 (armel) target and the
+GNU cross linker, and builds in it as the calling user:
+
+```sh
+./build.sh          # target/armv5te-unknown-linux-gnueabi/release/fbshell
+```
+
+For other phones, add the matching Rust target and linker in `docker/Dockerfile` and
+`.cargo/config.toml` and run `./build.sh cargo build --release --target <target>`.
+
+## Running
+
+Copy the binary to the phone (e.g. `/usr/local/bin/fbshell`) and start it on a free virtual
+console, switching to it:
+
+```sh
+openvt -c 2 -s -- /usr/local/bin/fbshell      # busybox openvt works too
+```
+
+`Exit` in the launcher ends it (`chvt 1` goes back to the first console). Or run it as the
+console's program from `/etc/inittab` instead of a shell. `--fb /dev/fbN` picks another
+framebuffer.
+
+The launcher's entries come from `$FBSHELL_LAUNCHER`, `~/.config/fbshell/launcher.conf` or
+`/etc/fbshell/launcher.conf`; see `examples/launcher.conf`. Without one, it offers Terminal,
+System monitor (`htop`) and Exit.
+
+## Licence
+
+MIT, see `LICENSE`.
