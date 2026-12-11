@@ -1,0 +1,108 @@
+//! FM radio: the V4L2 tuner (/dev/radio0) with seek, fine tuning, signal and volume. The
+//! last station is remembered in ~/.config/fbshell/radio. The headset cable is the antenna.
+//!
+//! Where the card has an "Audio Source" control (the P1i's audio DSP, after a handover with
+//! Symbian's FM radio playing), it is switched to FM while the app runs; without one the
+//! tuner's audio needs its own path to the speaker or headphones.
+
+use fbshell_sdk::device::{mixer, radio::Radio};
+use fbshell_sdk::ui::{App, Flow, Frame, Rect};
+use std::fs;
+use std::time::Duration;
+
+const DEVICE: &str = "/dev/radio0";
+const SOURCE: &str = "Audio Source";
+
+fn config() -> String {
+    format!("{}/.config/fbshell/radio", std::env::var("HOME").unwrap_or_else(|_| "/root".into()))
+}
+
+fn main() -> std::io::Result<()> {
+    let radio = Radio::open(DEVICE);
+    let saved: Option<f64> = fs::read_to_string(config()).ok().and_then(|s| s.trim().parse().ok());
+    let has_source = mixer::find(0, SOURCE).is_some();
+    if let Ok(r) = &radio {
+        let _ = r.set_muted(false);
+        let _ = r.set_volume(15);
+        // the last station, else the start of the common (87.5-108 MHz) band
+        let _ = r.tune(saved.unwrap_or(87.5));
+        if has_source {
+            let _ = mixer::set(0, SOURCE, "FM");
+        }
+    }
+    let mut volume: i64 = 15;
+    let mut seeking: Option<bool> = None;
+    let mut freq = radio.as_ref().ok().and_then(|r| r.frequency().ok()).unwrap_or(0.0);
+    let mut signal = radio.as_ref().map(|r| r.signal()).unwrap_or_default();
+
+    App::new()?.tick(Duration::from_millis(1000)).run(|f: &mut Frame| {
+        f.header("FM radio");
+        let t = f.theme();
+        let r = match &radio {
+            Ok(r) => r,
+            Err(e) => {
+                f.label(2, 4, &format!("{DEVICE}: {e}"), t.bad);
+                return Flow::Continue;
+            }
+        };
+        // a seek blocks: it was drawn as "Seeking" in the frame before, run it now
+        if let Some(up) = seeking.take() {
+            let _ = r.seek(up);
+            freq = r.frequency().unwrap_or(freq);
+            let _ = fs::create_dir_all(config().rsplit_once('/').unwrap().0);
+            let _ = fs::write(config(), format!("{freq:.2}\n"));
+        }
+        signal = r.signal();
+
+        let text = format!("{freq:.1}");
+        let w = Frame::big_text_width(&text);
+        f.big_text((40 - w) / 2 - 2, 2, &text, t.fg);
+        f.label((40 + w) / 2 - 1, 6, "MHz", t.dim);
+
+        // signal: ten steps
+        let bars = (signal.strength as usize + 5) / 10;
+        f.label(4, 9, "Signal", t.dim);
+        f.label(11, 9, &format!("{}{}", "|".repeat(bars), ".".repeat(10 - bars)), t.good);
+        f.label(23, 9, if signal.stereo { "stereo" } else { "mono" }, t.dim);
+
+        let mut retune = None;
+        let row = Rect::new(2, 11, 36, 3).columns(2, 2);
+        if f.button(row[0], "<< Seek") {
+            seeking = Some(false);
+        }
+        if f.button(row[1], "Seek >>") {
+            seeking = Some(true);
+        }
+        let row = Rect::new(2, 15, 36, 3).columns(2, 2);
+        if f.button(row[0], "- 0.1") {
+            retune = Some(freq - 0.1);
+        }
+        if f.button(row[1], "+ 0.1") {
+            retune = Some(freq + 0.1);
+        }
+        if let Some(mhz) = retune {
+            let _ = r.tune(mhz);
+            freq = r.frequency().unwrap_or(mhz);
+            let _ = fs::create_dir_all(config().rsplit_once('/').unwrap().0);
+            let _ = fs::write(config(), format!("{freq:.2}\n"));
+        }
+        f.label(2, 19, "Volume", t.dim);
+        if f.slider(Rect::new(9, 19, 29, 1), &mut volume, 0, 15) {
+            let _ = r.set_volume(volume as i32);
+        }
+        if seeking.is_some() {
+            f.label_centered(Rect::new(0, 21, 40, 1), "Seeking...", t.fg);
+            f.request_frame();
+        } else if !has_source {
+            f.label_centered(Rect::new(0, 21, 40, 1), "no FM audio path on this card", t.dim);
+        }
+        Flow::Continue
+    })?;
+    if let Ok(r) = &radio {
+        let _ = r.set_muted(true);
+    }
+    if has_source {
+        let _ = mixer::set(0, SOURCE, "PCM");
+    }
+    Ok(())
+}

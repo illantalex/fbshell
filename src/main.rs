@@ -42,6 +42,16 @@ struct VtStat {
     v_state: u16,
 }
 
+/// Whether input ends inside an escape sequence (its rest still to come).
+fn incomplete_escape(input: &[u8]) -> bool {
+    let Some(esc) = input.iter().rposition(|&b| b == 0x1b) else { return false };
+    match &input[esc + 1..] {
+        [] | [b'['] | [b'O'] => true,
+        [b'[', rest @ ..] => !rest.iter().any(|b| b.is_ascii_alphabetic() || *b == b'~'),
+        _ => false,
+    }
+}
+
 /// The virtual console number of stdin, if it is one.
 fn our_vt() -> Option<u16> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -120,6 +130,8 @@ enum Grab {
     Key(SoftKey),
     /// a drag in the terminal: where it started and the scrollback then
     Scroll { y: i32, from: usize },
+    /// touches reported to the program as mouse events
+    Mouse,
     Launcher,
 }
 
@@ -211,6 +223,8 @@ impl App {
                 Grab::Launcher
             } else if let Some(k) = self.keys.key_at(x, y) {
                 Grab::Key(k)
+            } else if self.session().map_or(false, |s| s.wants_mouse()) {
+                Grab::Mouse
             } else {
                 let from = self.session().map_or(0, |s| s.scrollback());
                 Grab::Scroll { y, from }
@@ -234,6 +248,18 @@ impl App {
                 self.keys.pressed = (on_key && !up).then_some(k);
                 if up && on_key {
                     self.soft_key(k);
+                }
+            }
+            Grab::Mouse => {
+                let kind = match t {
+                    Touch::Down(..) => 0,
+                    Touch::Move(..) => 1,
+                    Touch::Up(..) => 2,
+                };
+                let col = (x / CELL_W as i32).max(0) as u16;
+                let row = ((y - BAR_H as i32) / CELL_H as i32).max(0) as u16;
+                if let Some(s) = self.session() {
+                    s.mouse(kind, col, row);
                 }
             }
             Grab::Scroll { y: y0, from } => {
@@ -370,9 +396,21 @@ fn main() -> io::Result<()> {
             }
         }
         if fds[0].revents & libc::POLLIN != 0 {
-            let n = unsafe { libc::read(0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-            if n > 0 {
-                app.typed(&buf[..n as usize]);
+            let mut input = Vec::new();
+            loop {
+                let n = unsafe { libc::read(0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                input.extend_from_slice(&buf[..n as usize]);
+                // a keypad daemon types an escape sequence one character at a time
+                let mut more = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+                if !incomplete_escape(&input) || unsafe { libc::poll(&mut more, 1, 50) } <= 0 {
+                    break;
+                }
+            }
+            if !input.is_empty() {
+                app.typed(&input);
                 dirty = true;
             }
         } else if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {

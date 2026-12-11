@@ -1,7 +1,8 @@
 #!/bin/sh
 # build.sh -- build fbshell for ARMv5 Linux (armel, e.g. the Sony Ericsson P1i) in Docker.
 #
-#   ./build.sh                 target/armv5te-unknown-linux-gnueabi/release/fbshell
+#   ./build.sh                 target/armv5te-unknown-linux-gnueabi/release/fbshell and the
+#                              apps (fbshell-flashlight, -radio, -music, -settings)
 #   ./build.sh cargo ARGS...   any cargo command in the build environment
 #   ./build.sh shell           a shell in the build environment
 #
@@ -22,7 +23,7 @@ run() {
 case "$1" in
 cargo)	shift; run cargo "$@" ;;
 shell)	run bash ;;
-"")	run cargo build --release --target $TARGET
-	ls -l target/$TARGET/release/fbshell ;;
+"")	run cargo build --release --workspace --target $TARGET
+	ls -l target/$TARGET/release/fbshell target/$TARGET/release/fbshell-*[!d] ;;
 *)	sed -n '2,9p' "$0"; exit 1 ;;
 esac

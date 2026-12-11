@@ -130,6 +130,43 @@ impl Session {
         let _ = self.master.write_all(input);
     }
 
+    /// The program asked for mouse reports (touches go to it then).
+    pub fn wants_mouse(&self) -> bool {
+        self.parser.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None
+    }
+
+    /// Report a touch at cell (col, row) as an xterm mouse event of the left button, in
+    /// the encoding the program asked for: `kind` 0 press, 1 drag, 2 release.
+    pub fn mouse(&mut self, kind: u8, col: u16, row: u16) {
+        use vt100::{MouseProtocolEncoding as Enc, MouseProtocolMode as Mode};
+        let screen = self.parser.screen();
+        let wanted = match screen.mouse_protocol_mode() {
+            Mode::None => false,
+            Mode::Press => kind == 0,
+            Mode::PressRelease => kind != 1,
+            Mode::ButtonMotion | Mode::AnyMotion => true,
+        };
+        if !wanted {
+            return;
+        }
+        let (c, r) = (col.min(self.cols - 1) + 1, row.min(self.rows - 1) + 1);
+        let bytes = match screen.mouse_protocol_encoding() {
+            Enc::Sgr => {
+                let b = if kind == 1 { 32 } else { 0 };
+                format!("\x1b[<{b};{c};{r}{}", if kind == 2 { 'm' } else { 'M' }).into_bytes()
+            }
+            _ => {
+                let b: u8 = match kind {
+                    0 => 0,
+                    1 => 32,
+                    _ => 3,
+                };
+                vec![0x1b, b'[', b'M', 32 + b, (32 + c.min(223)) as u8, (32 + r.min(223)) as u8]
+            }
+        };
+        self.send(&bytes);
+    }
+
     /// The program asked for application cursor keys (ESC O A instead of ESC [ A).
     pub fn app_cursor(&self) -> bool {
         self.parser.screen().application_cursor()

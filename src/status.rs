@@ -52,8 +52,15 @@ fn read(path: impl AsRef<Path>) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
+extern "C" {
+    fn tzset();
+}
+
 fn clock() -> String {
     unsafe {
+        // localtime_r reads the zone once per process: tzset looks at /etc/localtime again,
+        // so a new time zone (Settings) shows without a restart
+        tzset();
         let t = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
         libc::localtime_r(&t, &mut tm);

@@ -1,0 +1,9 @@
+[package]
+name = "fbshell-sdk"
+version = "0.1.0"
+edition = "2021"
+description = "Write phone apps for fbshell: touch and keypad UI widgets for the terminal, device access"
+license = "MIT"
+
+[dependencies]
+libc = "0.2"

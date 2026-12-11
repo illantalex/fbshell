@@ -17,6 +17,53 @@ Ericsson P1i ([se_p1i_linux](https://github.com/illantalex/se_p1i_linux)) but no
 
 On the P1i's 240x320 display the terminal is 40 columns by 23 rows (6x12 font).
 
+## Apps
+
+Built with the SDK below, in `apps/`:
+
+| App | What it does |
+|---|---|
+| `fbshell-music` | Plays the MP3s (mpg123, with pause and position) and tracker modules (xmp) in `~/Music` and the card's `Music` folder; plays on in the background and moves to the next track; volume and output (speaker / headphones) |
+| `fbshell-radio` | FM tuner (`/dev/radio0`, V4L2): seek, fine tuning, signal, stereo, volume; remembers the station. Switches the card's `Audio Source` control to FM where there is one (the P1i after a handover with Symbian's FM radio playing) |
+| `fbshell-flashlight` | The torch / flash LED on and off, with its brightness; off when closed |
+| `fbshell-settings` | Display and keypad light, sound volume and output, Wi-Fi (on/off, networks, password, DHCP, power save), time zone, about the phone |
+
+## Writing apps: the SDK
+
+An fbshell app is an ordinary terminal program; any one works (`htop`, a shell script, an
+ncurses or ratatui program). While a program asks for xterm mouse reports, fbshell sends it
+touches as mouse clicks and drags, so touch works with standard libraries too.
+
+The `fbshell-sdk` crate (`sdk/`) makes such programs phone apps in a few lines:
+
+- `ui`: a cell screen redrawn with minimal output, and immediate-mode widgets for the
+  40x23 grid: buttons, on/off toggles, sliders, two-line lists with touch scrolling, text
+  fields, large digits. The keypad moves the focus (arrows, jog dial), Enter activates,
+  touch acts directly, Back (Ctrl-C) closes the app or goes up a page.
+- `device`: the hardware through standard Linux interfaces: backlight and LEDs (sysfs), ALSA
+  mixer controls, a V4L2 FM tuner, Wi-Fi through wpa_supplicant, the time zone.
+
+```rust
+use fbshell_sdk::ui::{App, Flow, Rect};
+
+fn main() -> std::io::Result<()> {
+    let mut count = 0;
+    App::new()?.run(|f| {
+        f.header("Counter");
+        f.label(2, 3, &format!("Pressed {count} times"), f.theme().fg);
+        if f.button(Rect::new(2, 6, 36, 3), "Press me") {
+            count += 1;
+        }
+        Flow::Continue
+    })
+}
+```
+
+The closure draws the whole screen each frame and gets the frame's event (`f.event`: a key,
+a touch, `Tick` with `App::tick`); widgets return what was done with them. Add a crate under
+`apps/` (and to the workspace in `Cargo.toml`), build, and list it in the launcher:
+`Counter = /usr/local/bin/counter`.
+
 ## How it works
 
 fbshell runs on a virtual console. It switches the console to graphics mode, so the kernel
@@ -43,7 +90,8 @@ Only Docker is needed; `build.sh` builds a Rust image with the ARMv5 (armel) tar
 GNU cross linker, and builds in it as the calling user:
 
 ```sh
-./build.sh          # target/armv5te-unknown-linux-gnueabi/release/fbshell
+./build.sh          # target/armv5te-unknown-linux-gnueabi/release/: fbshell and the apps
+./deploy.sh         # to root@192.168.7.2 (or the host given): /usr/local/bin, launcher.conf
 ```
 
 For other phones, add the matching Rust target and linker in `docker/Dockerfile` and
