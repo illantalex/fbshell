@@ -1,0 +1,14 @@
+#!/bin/sh
+# fbshell-console [TTY] -- fbshell as a console's program, started by init instead of a
+# getty (deploy.sh --console TTY puts it into /etc/inittab):
+#
+#   1:2345:respawn:/usr/local/sbin/fbshell-console tty1
+#
+# When fbshell ends (the launcher's Exit, or it cannot start), the console gets its usual
+# auto-login shell; logging out of that shell starts fbshell again (init respawns this).
+TTY=${1:-tty1}
+export HOME=/root SHELL=/bin/bash TERM=linux
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+cd "$HOME" || cd /
+/usr/local/bin/fbshell </dev/"$TTY" >/dev/"$TTY" 2>&1
+exec /sbin/agetty --autologin root --noclear "$TTY" linux

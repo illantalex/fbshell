@@ -106,9 +106,13 @@ console, switching to it:
 openvt -c 2 -s -- /usr/local/bin/fbshell      # busybox openvt works too
 ```
 
-`Exit` in the launcher ends it (`chvt 1` goes back to the first console). Or run it as the
-console's program from `/etc/inittab` instead of a shell. `--fb /dev/fbN` picks another
-framebuffer.
+`Exit` in the launcher ends it (`chvt 1` goes back to the first console). `--fb /dev/fbN`
+picks another framebuffer.
+
+To make fbshell what the phone shows after boot, `./deploy.sh --console tty1` replaces that
+console's getty in `/etc/inittab` with `fbshell-console tty1` (the old line stays, commented
+out). `Exit` then leaves an auto-login shell on the console, and logging out of it starts
+fbshell again.
 
 The launcher's entries come from `$FBSHELL_LAUNCHER`, `~/.config/fbshell/launcher.conf` or
 `/etc/fbshell/launcher.conf`; see `examples/launcher.conf`. Without one, it offers Terminal,
