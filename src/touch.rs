@@ -7,8 +7,8 @@ use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 
-const EV_SYN: u16 = 0;
-const EV_KEY: u16 = 1;
+pub(crate) const EV_SYN: u16 = 0;
+pub(crate) const EV_KEY: u16 = 1;
 const EV_ABS: u16 = 3;
 const SYN_REPORT: u16 = 0;
 const BTN_TOUCH: u16 = 0x14a;
@@ -18,12 +18,12 @@ const ABS_Y: u16 = 1;
 /// struct input_event: the kernel's timeval uses unsigned longs, as wide as usize.
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
-struct InputEvent {
-    sec: usize,
-    usec: usize,
-    kind: u16,
-    code: u16,
-    value: i32,
+pub(crate) struct InputEvent {
+    pub sec: usize,
+    pub usec: usize,
+    pub kind: u16,
+    pub code: u16,
+    pub value: i32,
 }
 
 #[repr(C)]
@@ -38,12 +38,26 @@ struct AbsInfo {
 }
 
 /// _IOR('E', nr, size) / _IOC(READ, 'E', nr, size)
-const fn eviocg(nr: u32, size: usize) -> libc::c_ulong {
+pub(crate) const fn eviocg(nr: u32, size: usize) -> libc::c_ulong {
     (2 << 30 | (size as u32) << 16 | (b'E' as u32) << 8 | nr) as libc::c_ulong
 }
 
-fn test_bit(bits: &[u8], n: u16) -> bool {
+pub(crate) fn test_bit(bits: &[u8], n: u16) -> bool {
     bits.get(n as usize / 8).map_or(false, |b| b & 1 << (n % 8) != 0)
+}
+
+/// /dev/input/event*, in order.
+pub(crate) fn event_devices() -> Vec<std::path::PathBuf> {
+    let mut paths: Vec<_> = fs::read_dir("/dev/input")
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.file_name().map_or(false, |n| n.to_string_lossy().starts_with("event")))
+                .collect()
+        })
+        .unwrap_or_default();
+    paths.sort();
+    paths
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -66,14 +80,7 @@ pub struct Touchscreen {
 impl Touchscreen {
     /// The first touchscreen in /dev/input, mapped to a screen of `w` x `h` pixels.
     pub fn open(w: usize, h: usize) -> Option<Touchscreen> {
-        let mut paths: Vec<_> = fs::read_dir("/dev/input")
-            .ok()?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.file_name().map_or(false, |n| n.to_string_lossy().starts_with("event")))
-            .collect();
-        paths.sort();
-        paths.into_iter().find_map(|p| Self::probe(&p, w as i32, h as i32).ok().flatten())
+        event_devices().into_iter().find_map(|p| Self::probe(&p, w as i32, h as i32).ok().flatten())
     }
 
     fn probe(path: &std::path::Path, w: i32, h: i32) -> io::Result<Option<Touchscreen>> {

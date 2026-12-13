@@ -14,6 +14,11 @@ Ericsson P1i ([se_p1i_linux](https://github.com/illantalex/se_p1i_linux)) but no
 - **Several programs**: a tap on the status bar (or Home) goes back to the launcher and
   leaves the program running, marked with a green dot; choosing its entry again resumes it.
   When a program exits, its entry starts it afresh.
+- **Display and lock screen**: the power key switches the display off, and so does a minute
+  without input (`--timeout SECONDS`, 0 for never). The power key or any key brings it back
+  on a lock screen with a large clock, the date and the battery; a swipe up or Enter twice
+  unlocks it, and it goes dark again after 10 s. Touches do not wake the display. While it
+  is off fbshell sleeps until input, so the phone can stay in its deepest idle state.
 
 On the P1i's 240x320 display the terminal is 40 columns by 23 rows (6x12 font).
 
@@ -108,6 +113,12 @@ openvt -c 2 -s -- /usr/local/bin/fbshell      # busybox openvt works too
 
 `Exit` in the launcher ends it (`chvt 1` goes back to the first console). `--fb /dev/fbN`
 picks another framebuffer.
+
+The display is switched through the first backlight's `bl_power`, and the power key is the
+first input device with `KEY_POWER`. While fbshell runs it writes its pid to
+`/run/fbshell.pid`, so that whatever else would act on the power key leaves the display to
+it (the P1i's `p1ibat` does). Without write access there, fbshell leaves the power key alone
+and follows the backlight instead.
 
 To make fbshell what the phone shows after boot, `./deploy.sh --console tty1` replaces that
 console's getty in `/etc/inittab` with `fbshell-console tty1` (the old line stays, commented

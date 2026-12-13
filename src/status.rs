@@ -56,7 +56,8 @@ extern "C" {
     fn tzset();
 }
 
-fn clock() -> String {
+/// The local time now.
+pub fn local_time() -> libc::tm {
     unsafe {
         // localtime_r reads the zone once per process: tzset looks at /etc/localtime again,
         // so a new time zone (Settings) shows without a restart
@@ -64,8 +65,13 @@ fn clock() -> String {
         let t = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
         libc::localtime_r(&t, &mut tm);
-        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+        tm
     }
+}
+
+fn clock() -> String {
+    let tm = local_time();
+    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
 }
 
 fn battery() -> Option<Battery> {

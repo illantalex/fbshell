@@ -8,19 +8,26 @@
 //! from the console, so anything that types into it works (a keyboard, or a daemon that maps
 //! a phone keypad).
 //!
-//!   fbshell [--fb /dev/fb0]
+//! It also switches the display: off with the power key or after `--timeout` seconds without
+//! input (0: never), on again with the power key or any key, behind a lock screen.
+//!
+//!   fbshell [--fb /dev/fb0] [--timeout 60]
 
 mod canvas;
+mod display;
 mod fb;
 mod launcher;
+mod lockscreen;
 mod softkeys;
 mod status;
 mod term;
 mod touch;
 
 use canvas::Canvas;
+use display::{Backlight, InputWatch, Owner, PowerKey};
 use fb::Framebuffer;
 use launcher::{Action, Launcher};
+use lockscreen::LockScreen;
 use softkeys::{SoftKey, SoftKeys, KEYS_H};
 use status::{Status, BAR_H};
 use std::io;
@@ -72,6 +79,8 @@ fn in_front(vt: Option<u16>) -> bool {
 
 const STATUS_EVERY: Duration = Duration::from_secs(2);
 const FRAME_MIN: Duration = Duration::from_millis(40);
+/// The lock screen goes dark again after this without input
+const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 static QUIT: AtomicBool = AtomicBool::new(false);
 
@@ -148,6 +157,11 @@ struct App {
     rows: u16,
     cols: u16,
     quit: bool,
+    backlight: Option<Backlight>,
+    /// the display is on (as far as fbshell knows)
+    on: bool,
+    locked: bool,
+    lock: LockScreen,
 }
 
 impl App {
@@ -293,7 +307,41 @@ impl App {
         }
     }
 
+    /// Display off; it comes back locked. A panel with its own frame memory (the P1i's) keeps
+    /// showing the last frame, readable in daylight without the backlight: black first, and
+    /// time for it to reach the panel before the display controller is held.
+    fn screen_off(&mut self) {
+        if let Some(b) = &self.backlight {
+            let h = self.canvas.h;
+            self.canvas.fill(0, 0, self.canvas.w as i32, h as i32, 0);
+            self.fb.present(&self.canvas, 0, h);
+            std::thread::sleep(Duration::from_millis(100));
+            b.set(false);
+        }
+        self.on = false;
+        self.locked = true;
+        self.grab = None;
+        self.keys.pressed = None;
+    }
+
+    /// Display on, with the lock screen drawn first so the old screen does not flash up.
+    fn screen_on(&mut self) {
+        self.status = Status::read();
+        self.lock.reset();
+        self.on = true;
+        self.draw(false);
+        if let Some(b) = &self.backlight {
+            b.set(true);
+        }
+    }
+
     fn draw(&mut self, bar_only: bool) {
+        if self.locked {
+            self.lock.draw(&mut self.canvas, &self.status);
+            let h = self.canvas.h;
+            self.fb.present(&self.canvas, 0, h);
+            return;
+        }
         self.status.draw(&mut self.canvas);
         if bar_only {
             self.fb.present(&self.canvas, 0, BAR_H);
@@ -322,6 +370,11 @@ fn main() -> io::Result<()> {
         Some(i) => args.get(i + 1).cloned().unwrap_or_default(),
         None => "/dev/fb0".to_string(),
     };
+    let timeout = match args.iter().position(|a| a == "--timeout") {
+        Some(i) => args.get(i + 1).and_then(|t| t.parse().ok()).unwrap_or(60),
+        None => 60,
+    };
+    let timeout = (timeout > 0).then(|| Duration::from_secs(timeout));
     let fb = Framebuffer::open(&fb_path).map_err(|e| {
         eprintln!("fbshell: {fb_path}: {e}");
         e
@@ -343,10 +396,23 @@ fn main() -> io::Result<()> {
         rows: ((h - BAR_H - KEYS_H) / CELL_H) as u16,
         cols: (w / CELL_W) as u16,
         quit: false,
+        backlight: Backlight::find(),
+        on: true,
+        locked: false,
+        lock: LockScreen::default(),
     };
     let console = Console::take();
     let vt = our_vt();
     let mut touch = Touchscreen::open(w, h);
+    if let Some(b) = &app.backlight {
+        b.set(true);
+    }
+    // the power key is ours only with the pid file that tells p1ibat so (else it switches
+    // the display itself, and fbshell follows the backlight)
+    let owner = app.backlight.as_ref().and_then(|_| Owner::claim());
+    let mut power = owner.as_ref().and_then(|_| PowerKey::open());
+    let watch = owner.as_ref().and_then(|_| InputWatch::new());
+    let mut last_input = Instant::now();
 
     let mut next_status = Instant::now() + STATUS_EVERY;
     let mut last_frame = Instant::now() - FRAME_MIN;
@@ -354,21 +420,39 @@ fn main() -> io::Result<()> {
     let mut buf = [0u8; 1024];
     while !QUIT.load(Ordering::Relaxed) && !app.quit {
         let now = Instant::now();
-        if dirty && now >= last_frame + FRAME_MIN {
+        // the display goes off after a while without input (sooner on the lock screen)
+        let idle = if app.locked { Some(LOCK_TIMEOUT) } else { timeout };
+        let off_at = idle.filter(|_| app.on && app.backlight.is_some()).map(|d| last_input + d);
+        if off_at.map_or(false, |t| now >= t) {
+            app.screen_off();
+        }
+        if app.on && dirty && now >= last_frame + FRAME_MIN {
             app.draw(false);
             dirty = false;
             last_frame = now;
         }
-        let mut wake = next_status;
-        if dirty {
-            wake = wake.min(last_frame + FRAME_MIN);
-        }
-        let timeout = wake.saturating_duration_since(Instant::now()).as_millis() as i32;
+        // with the display off nothing is drawn or polled: asleep until input (unless the
+        // backlight is someone else's, to follow)
+        let timeout = if app.on || owner.is_none() {
+            let mut wake = next_status;
+            if app.on && dirty {
+                wake = wake.min(last_frame + FRAME_MIN);
+            }
+            if let Some(t) = off_at {
+                wake = wake.min(t);
+            }
+            wake.saturating_duration_since(Instant::now()).as_millis() as i32
+        } else {
+            -1
+        };
 
-        // stdin, the touchscreen (or -1: ignored by poll), the programs
+        // stdin, the touchscreen, the power key, new input devices (-1: ignored by poll), the
+        // programs
         let mut fds = vec![
             libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: touch.as_ref().map_or(-1, Touchscreen::fd), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: power.as_ref().map_or(-1, PowerKey::fd), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: watch.as_ref().map_or(-1, InputWatch::fd), events: libc::POLLIN, revents: 0 },
         ];
         for r in &app.running {
             fds.push(libc::pollfd { fd: r.session.fd(), events: libc::POLLIN, revents: 0 });
@@ -378,7 +462,30 @@ fn main() -> io::Result<()> {
             continue; // EINTR (a signal)
         }
 
-        let ready: Vec<bool> = fds[2..].iter().map(|f| f.revents != 0).collect();
+        if fds[3].revents != 0 {
+            if let Some(w) = &watch {
+                w.drain();
+            }
+            if power.is_none() {
+                power = PowerKey::open();
+            }
+        }
+        if fds[2].revents != 0 {
+            match power.as_mut().map(PowerKey::read) {
+                Some(Some(true)) => {
+                    if app.on {
+                        app.screen_off();
+                    } else {
+                        app.screen_on();
+                        last_input = Instant::now();
+                    }
+                }
+                Some(Some(false)) => {}
+                _ => power = PowerKey::open(), // gone: p1ibat restarted
+            }
+        }
+
+        let ready: Vec<bool> = fds[4..].iter().map(|f| f.revents != 0).collect();
         if ready.iter().any(|&r| r) {
             let shown = app.view.map(|v| ready[v]).unwrap_or(false);
             let before = app.running.len();
@@ -388,10 +495,16 @@ fn main() -> io::Result<()> {
         }
         if fds[1].revents != 0 {
             let touches = touch.as_mut().map(Touchscreen::read).unwrap_or_default();
-            if in_front(vt) {
+            // touches do not wake the display (a phone in a pocket)
+            if app.on && in_front(vt) && !touches.is_empty() {
                 for t in touches {
-                    app.touch(t);
+                    if !app.locked {
+                        app.touch(t);
+                    } else if app.lock.touch(t) {
+                        app.locked = false;
+                    }
                 }
+                last_input = Instant::now();
                 dirty = true;
             }
         }
@@ -410,7 +523,17 @@ fn main() -> io::Result<()> {
                 }
             }
             if !input.is_empty() {
-                app.typed(&input);
+                if !app.on {
+                    // any key wakes the display, onto the lock screen; the key goes no further
+                    app.screen_on();
+                } else if app.locked {
+                    if app.lock.input(&input) {
+                        app.locked = false;
+                    }
+                } else {
+                    app.typed(&input);
+                }
+                last_input = Instant::now();
                 dirty = true;
             }
         } else if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
@@ -418,11 +541,31 @@ fn main() -> io::Result<()> {
         }
 
         if Instant::now() >= next_status {
-            let s = Status::read();
-            if s != app.status {
-                app.status = s;
-                if !dirty {
-                    app.draw(true);
+            // switched by someone else (p1ibat without our pid file, an app)?
+            let lit = app.backlight.as_ref().map_or(true, Backlight::is_on);
+            if lit != app.on {
+                if lit {
+                    app.locked = owner.is_some() || app.locked;
+                    app.on = true;
+                    app.lock.reset();
+                    last_input = Instant::now();
+                    dirty = true;
+                } else {
+                    app.on = false;
+                    app.locked = true;
+                }
+            }
+            if app.on {
+                let s = Status::read();
+                if app.locked {
+                    // the clock, and the hint going back after a single Enter
+                    app.status = s;
+                    dirty = true;
+                } else if s != app.status {
+                    app.status = s;
+                    if !dirty {
+                        app.draw(true);
+                    }
                 }
             }
             next_status = Instant::now() + STATUS_EVERY;
@@ -430,6 +573,10 @@ fn main() -> io::Result<()> {
     }
 
     app.running.clear();
+    if let Some(b) = &app.backlight {
+        b.set(true); // for the console that follows
+    }
+    drop(owner);
     // leave a black screen for the console to redraw on
     app.canvas.fill(0, 0, w as i32, h as i32, 0);
     app.fb.present(&app.canvas, 0, h);
