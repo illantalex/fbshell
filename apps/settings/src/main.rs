@@ -79,6 +79,7 @@ impl State {
         if let Some(i) = &self.iface {
             if self.want_dhcp && self.wifi.get("wpa_state").map(String::as_str) == Some("COMPLETED") {
                 self.want_dhcp = false;
+                // already asking, but its next try may be seconds away
                 if wifi::address(i).is_none() {
                     let _ = wifi::dhcp(i);
                 }
@@ -166,7 +167,10 @@ fn wifi_page(f: &mut Frame, s: &mut State) {
     let up = wifi::is_up(&iface);
     if f.toggle(Rect::new(2, 2, 36, 3), if up { "Wi-Fi on" } else { "Wi-Fi off" }, up) {
         match wifi::set_up(&iface, !up) {
-            Ok(()) => s.message.clear(),
+            Ok(()) => {
+                s.want_dhcp = !up;
+                s.message.clear();
+            }
             Err(e) => s.message = e.to_string(),
         }
         s.refresh_wifi();

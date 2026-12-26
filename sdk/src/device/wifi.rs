@@ -5,7 +5,9 @@ use super::run;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixDatagram;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -69,8 +71,11 @@ fn ok(reply: io::Result<String>) -> io::Result<()> {
     Ok(())
 }
 
-/// Bring the interface up (starting wpa_supplicant if needed) or down.
+/// Bring the interface up (starting wpa_supplicant if needed) or down, with DHCP.
 pub fn set_up(iface: &str, up: bool) -> io::Result<()> {
+    if !up {
+        dhcp_release(iface);
+    }
     let state = if up { "up" } else { "down" };
     run("ip", &["link", "set", iface, state]).ok_or_else(|| io::Error::new(io::ErrorKind::Other, "ip link failed"))?;
     if up && socket(iface).is_none() {
@@ -89,6 +94,9 @@ pub fn set_up(iface: &str, up: bool) -> io::Result<()> {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+    if up {
+        dhcp(iface)?;
     }
     Ok(())
 }
@@ -158,38 +166,75 @@ pub fn connect(iface: &str, ssid: &str, passphrase: Option<&str>) -> io::Result<
     }
     ok(request(iface, &format!("SELECT_NETWORK {id}")))?;
     let _ = request(iface, "SAVE_CONFIG");
-    Ok(())
+    dhcp(iface)
 }
 
 pub fn disconnect(iface: &str) -> io::Result<()> {
     ok(request(iface, "DISCONNECT"))
 }
 
-/// Ask for an address by DHCP in the background (BusyBox udhcpc), once associated.
-pub fn dhcp(iface: &str) -> io::Result<()> {
-    const SCRIPT: &str = "/run/fbshell-udhcpc.sh";
-    fs::write(
-        SCRIPT,
-        "#!/bin/sh\n# written by fbshell: address, default route and DNS from udhcpc\n\
-         case \"$1\" in\nbound|renew)\n\
-         \tip addr flush dev \"$interface\"\n\
-         \tip addr add \"$ip/${mask:-24}\" dev \"$interface\"\n\
-         \t[ -n \"$router\" ] && ip route replace default via ${router%% *} dev \"$interface\"\n\
-         \t[ -n \"$dns\" ] && { for d in $dns; do echo \"nameserver $d\"; done > /etc/resolv.conf; } ;;\n\
-         deconfig) ip addr flush dev \"$interface\" ;;\nesac\n",
-    )?;
-    let _ = Command::new("chmod").args(["+x", SCRIPT]).status();
+/// udhcpc's script: address, routes and DNS. The Wi-Fi's two half routes go before another
+/// interface's default route (USB) without removing it, and vanish with the address; the
+/// name servers from before are put back by "deconfig".
+const DHCP_SCRIPT: &str = r#"#!/bin/sh
+# written by fbshell, run by udhcpc
+SAVED=/etc/fbshell/resolv.conf.saved
+case "$1" in
+bound|renew)
+	[ "$1" = renew ] || ip addr flush dev "$interface"
+	ip addr replace "$ip/${mask:-24}" dev "$interface"
+	if [ -n "$router" ]; then
+		ip route replace 0.0.0.0/1 via "${router%% *}" dev "$interface"
+		ip route replace 128.0.0.0/1 via "${router%% *}" dev "$interface"
+	fi
+	if [ -n "$dns" ]; then
+		[ -e "$SAVED" ] || cat /etc/resolv.conf > "$SAVED"
+		for d in $dns; do echo "nameserver $d"; done > /etc/resolv.conf
+	fi ;;
+deconfig)
+	ip addr flush dev "$interface"
+	[ ! -e "$SAVED" ] || { cat "$SAVED" > /etc/resolv.conf && rm "$SAVED"; } ;;
+esac
+"#;
+/// Not in /run: Debian mounts it noexec, and udhcpc runs the script directly.
+const DHCP_SCRIPT_PATH: &str = "/etc/fbshell/udhcpc.sh";
+
+fn dhcp_stop(iface: &str) {
     let _ = Command::new("pkill").args(["-f", &format!("udhcpc -i {iface} ")]).status();
-    let prog = if Path::new("/sbin/udhcpc").exists() || Path::new("/usr/bin/udhcpc").exists() { "udhcpc" } else { "busybox" };
-    let mut cmd = Command::new(prog);
-    if prog == "busybox" {
-        cmd.arg("udhcpc");
+}
+
+/// Get an address by DHCP and keep it, in the background (BusyBox udhcpc): asks until there is
+/// an answer, so it can be started before the network is joined. Started over by each call.
+pub fn dhcp(iface: &str) -> io::Result<()> {
+    if let Some(dir) = Path::new(DHCP_SCRIPT_PATH).parent() {
+        fs::create_dir_all(dir)?;
     }
-    cmd.args(["-i", iface, "-s", SCRIPT, "-b", "-t", "5"])
+    fs::write(DHCP_SCRIPT_PATH, DHCP_SCRIPT)?;
+    fs::set_permissions(DHCP_SCRIPT_PATH, fs::Permissions::from_mode(0o755))?;
+    dhcp_stop(iface);
+    let prog = if ["/sbin/udhcpc", "/usr/sbin/udhcpc", "/usr/bin/udhcpc"].iter().any(|p| Path::new(p).exists()) {
+        "udhcpc"
+    } else {
+        "busybox udhcpc"
+    };
+    // its own process group and parent: it outlives the app and its terminal
+    let cmd = format!("{prog} -i {iface} -f -s {DHCP_SCRIPT_PATH} -t 3 -T 2 -A 8 &");
+    Command::new("sh")
+        .args(["-c", &cmd])
+        .process_group(0)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()?;
     Ok(())
+}
+
+/// End DHCP; the address, the routes and the name servers go.
+pub fn dhcp_release(iface: &str) {
+    dhcp_stop(iface);
+    if Path::new(DHCP_SCRIPT_PATH).exists() {
+        let _ = Command::new("sh").args([DHCP_SCRIPT_PATH, "deconfig"]).env("interface", iface).status();
+    }
 }
 
 pub fn power_save(iface: &str) -> Option<bool> {
