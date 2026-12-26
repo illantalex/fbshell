@@ -1,5 +1,5 @@
 //! The row of on-screen keys under the terminal: what a phone keypad lacks (Esc, Tab, Ctrl,
-//! arrows) and Home, back to the launcher with the program left running.
+//! arrows), Sym for the table of special characters, and Home, back to the launcher with the program left running.
 
 use crate::canvas::Canvas;
 use embedded_graphics::mono_font::iso_8859_1::FONT_6X12;
@@ -17,6 +17,7 @@ pub enum SoftKey {
     Esc,
     Tab,
     Ctrl,
+    Sym,
     Left,
     Up,
     Down,
@@ -24,10 +25,11 @@ pub enum SoftKey {
     Home,
 }
 
-const KEYS: [SoftKey; 8] = [
+const KEYS: [SoftKey; 9] = [
     SoftKey::Esc,
     SoftKey::Tab,
     SoftKey::Ctrl,
+    SoftKey::Sym,
     SoftKey::Left,
     SoftKey::Up,
     SoftKey::Down,
@@ -41,11 +43,13 @@ pub struct SoftKeys {
     pub pressed: Option<SoftKey>,
     /// Ctrl applies to the next key typed
     pub ctrl: bool,
+    /// the table of special characters is open
+    pub sym: bool,
 }
 
 impl SoftKeys {
     pub fn new(screen_w: usize, screen_h: usize) -> SoftKeys {
-        SoftKeys { y0: (screen_h - KEYS_H) as i32, w: screen_w as i32, pressed: None, ctrl: false }
+        SoftKeys { y0: (screen_h - KEYS_H) as i32, w: screen_w as i32, pressed: None, ctrl: false, sym: false }
     }
 
     pub fn top(&self) -> i32 {
@@ -70,7 +74,7 @@ impl SoftKeys {
             SoftKey::Up => arrow(b"\x1b[A", b"\x1bOA"),
             SoftKey::Down => arrow(b"\x1b[B", b"\x1bOB"),
             SoftKey::Right => arrow(b"\x1b[C", b"\x1bOC"),
-            SoftKey::Ctrl | SoftKey::Home => b"",
+            SoftKey::Ctrl | SoftKey::Sym | SoftKey::Home => b"",
         }
     }
 
@@ -83,7 +87,7 @@ impl SoftKeys {
             let x1 = (i as i32 + 1) * self.w / n;
             let bg = if self.pressed == Some(k) {
                 PRESSED_BG
-            } else if k == SoftKey::Ctrl && self.ctrl {
+            } else if (k == SoftKey::Ctrl && self.ctrl) || (k == SoftKey::Sym && self.sym) {
                 LATCHED_BG
             } else {
                 KEY_BG
@@ -95,6 +99,7 @@ impl SoftKeys {
                 SoftKey::Esc => "Esc",
                 SoftKey::Tab => "Tab",
                 SoftKey::Ctrl => "Ctl",
+                SoftKey::Sym => "Sym",
                 SoftKey::Home => "Home",
                 _ => "",
             };

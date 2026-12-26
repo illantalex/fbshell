@@ -9,15 +9,18 @@ Ericsson P1i ([se_p1i_linux](https://github.com/illantalex/se_p1i_linux)) but no
   a jog dial and Enter, with their digit key, or by touch.
 - **Terminal view**: an entry's command (or a login shell) runs on a pseudo-terminal under
   the status bar; full-screen programs such as `htop` or `nano` work. A row of soft keys
-  under it gives what a phone keypad lacks: Esc, Tab, Ctrl (for the next key), arrows and
-  Home. Dragging scrolls back through the output (500 lines); a key returns to the bottom.
+  under it gives what a phone keypad lacks: Esc, Tab, Ctrl (for the next key), Sym, arrows
+  and Home. Sym opens a table of special characters: a tap types one, or the arrow keys /
+  jog dial and Enter do. Dragging scrolls back through the output (500 lines); a key returns
+  to the bottom.
 - **Several programs**: a tap on the status bar (or Home) goes back to the launcher and
   leaves the program running, marked with a green dot; choosing its entry again resumes it.
   When a program exits, its entry starts it afresh.
 - **Display and lock screen**: the power key switches the display off, and so does a minute
   without input (`--timeout SECONDS`, 0 for never). The power key or any key brings it back
-  on a lock screen with a large clock, the date and the battery; a swipe up or Enter twice
-  unlocks it, and it goes dark again after 10 s. Touches do not wake the display. While it
+  on a lock screen with a large clock, the date and the battery; the `*` key and then Enter
+  unlock it, and it goes dark again after 10 s. Touches neither wake nor unlock the display,
+  so it stays locked in a pocket. While it
   is off fbshell sleeps until input, so the phone can stay in its deepest idle state.
 
 On the P1i's 240x320 display the terminal is 40 columns by 23 rows (6x12 font).

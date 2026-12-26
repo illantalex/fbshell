@@ -20,6 +20,7 @@ mod launcher;
 mod lockscreen;
 mod softkeys;
 mod status;
+mod symbols;
 mod term;
 mod touch;
 
@@ -33,6 +34,7 @@ use status::{Status, BAR_H};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use symbols::{Pick, Symbols};
 use term::{Session, CELL_H, CELL_W};
 use touch::{Touch, Touchscreen};
 
@@ -141,6 +143,7 @@ enum Grab {
     Scroll { y: i32, from: usize },
     /// touches reported to the program as mouse events
     Mouse,
+    Symbols,
     Launcher,
 }
 
@@ -150,6 +153,7 @@ struct App {
     status: Status,
     launcher: Launcher,
     keys: SoftKeys,
+    symbols: Symbols,
     running: Vec<Running>,
     /// index into `running` of the program on screen; None: the launcher
     view: Option<usize>,
@@ -167,6 +171,7 @@ struct App {
 impl App {
     /// Show an entry's program, starting it unless it is still running.
     fn choose(&mut self, entry: usize) {
+        self.symbols.open = false;
         if let Some(i) = self.running.iter().position(|r| r.entry == entry) {
             self.view = Some(i);
             return;
@@ -194,9 +199,29 @@ impl App {
         self.view.map(|i| &mut self.running[i].session)
     }
 
-    /// Typed input for the program on screen (Ctrl latch, cursor key mode, back to the
-    /// live screen) or the launcher.
+    fn symbols_open(&self) -> bool {
+        self.view.is_some() && self.symbols.open
+    }
+
+    /// What came of a touch or key in the table of special characters.
+    fn picked(&mut self, pick: Pick) {
+        self.symbols.open = pick == Pick::Open;
+        if let Pick::Char(ch) = pick {
+            self.typed(&[ch]);
+        }
+    }
+
+    /// Typed input for the table of special characters if it is open, for the program on
+    /// screen (Ctrl latch, cursor key mode, back to the live screen) or the launcher.
     fn typed(&mut self, input: &[u8]) {
+        if self.symbols_open() {
+            let pick = self.symbols.input(input);
+            if pick != Pick::Pass {
+                self.picked(pick);
+                return;
+            }
+            self.symbols.open = false;
+        }
         let ctrl = std::mem::take(&mut self.keys.ctrl);
         let Some(s) = self.session() else {
             if let Some(entry) = self.launcher.input(input) {
@@ -216,6 +241,7 @@ impl App {
         match key {
             SoftKey::Home => self.view = None,
             SoftKey::Ctrl => self.keys.ctrl = !self.keys.ctrl,
+            SoftKey::Sym => self.symbols.toggle(),
             _ => {
                 if let Some(s) = self.session() {
                     let bytes = SoftKeys::bytes(key, s.app_cursor());
@@ -237,6 +263,8 @@ impl App {
                 Grab::Launcher
             } else if let Some(k) = self.keys.key_at(x, y) {
                 Grab::Key(k)
+            } else if self.symbols_open() {
+                Grab::Symbols
             } else if self.session().map_or(false, |s| s.wants_mouse()) {
                 Grab::Mouse
             } else {
@@ -263,6 +291,10 @@ impl App {
                 if up && on_key {
                     self.soft_key(k);
                 }
+            }
+            Grab::Symbols => {
+                let pick = self.symbols.touch(t);
+                self.picked(pick);
             }
             Grab::Mouse => {
                 let kind = match t {
@@ -352,6 +384,10 @@ impl App {
                 let top = self.keys.top();
                 self.canvas.fill(0, BAR_H as i32, self.canvas.w as i32, top - BAR_H as i32, 0);
                 self.running[i].session.draw(&mut self.canvas, BAR_H as i32);
+                if self.symbols.open {
+                    self.symbols.draw(&mut self.canvas);
+                }
+                self.keys.sym = self.symbols.open;
                 self.keys.draw(&mut self.canvas);
             }
             None => {
@@ -384,12 +420,14 @@ fn main() -> io::Result<()> {
     }
 
     let (w, h) = (fb.width, fb.height);
+    let keys = SoftKeys::new(w, h);
     let mut app = App {
         fb,
         canvas: Canvas::new(w, h),
         status: Status::read(),
         launcher: Launcher::new(launcher::load()),
-        keys: SoftKeys::new(w, h),
+        symbols: Symbols::new(w, keys.top()),
+        keys,
         running: Vec::new(),
         view: None,
         grab: None,
@@ -495,14 +533,10 @@ fn main() -> io::Result<()> {
         }
         if fds[1].revents != 0 {
             let touches = touch.as_mut().map(Touchscreen::read).unwrap_or_default();
-            // touches do not wake the display (a phone in a pocket)
-            if app.on && in_front(vt) && !touches.is_empty() {
+            // touches neither wake the display nor unlock it (a phone in a pocket)
+            if app.on && !app.locked && in_front(vt) && !touches.is_empty() {
                 for t in touches {
-                    if !app.locked {
-                        app.touch(t);
-                    } else if app.lock.touch(t) {
-                        app.locked = false;
-                    }
+                    app.touch(t);
                 }
                 last_input = Instant::now();
                 dirty = true;
@@ -558,7 +592,7 @@ fn main() -> io::Result<()> {
             if app.on {
                 let s = Status::read();
                 if app.locked {
-                    // the clock, and the hint going back after a single Enter
+                    // the clock, and the hint going back after a single *
                     app.status = s;
                     dirty = true;
                 } else if s != app.status {

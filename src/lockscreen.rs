@@ -1,9 +1,8 @@
 //! The lock screen, shown when the display comes back on: a large clock, the date and the
-//! battery. A swipe up or Enter twice unlocks it.
+//! battery. The * key and then Enter unlock it; touches do nothing (a phone in a pocket).
 
 use crate::canvas::Canvas;
 use crate::status::{local_time, Status, BAR_H};
-use crate::touch::Touch;
 use embedded_graphics::mono_font::iso_8859_1::{FONT_6X12, FONT_9X15};
 use std::time::{Duration, Instant};
 
@@ -12,10 +11,8 @@ const FG: u32 = 0xe8e8e8;
 const DIM: u32 = 0x6c7380;
 const GOOD: u32 = 0x58c46a;
 const LOW: u32 = 0xe05050;
-/// How far up a swipe has to go
-const UNLOCK_DRAG: i32 = 80;
-/// The second Enter within this
-const ENTER_AGAIN: Duration = Duration::from_secs(2);
+/// Enter within this after *
+const ENTER_WITHIN: Duration = Duration::from_secs(3);
 
 const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const MONTHS: [&str; 12] = [
@@ -33,9 +30,8 @@ const COLON_W: i32 = 24;
 
 #[derive(Default)]
 pub struct LockScreen {
-    /// where a swipe started, and how far up it is now
-    drag: Option<(i32, i32)>,
-    enter_at: Option<Instant>,
+    /// when * was pressed, if no other key was since
+    star_at: Option<Instant>,
 }
 
 fn digit(c: &mut Canvas, x: i32, y: i32, d: u8, color: u32) {
@@ -70,29 +66,26 @@ impl LockScreen {
         *self = LockScreen::default();
     }
 
-    /// Keys: true when they unlock (Enter twice).
-    pub fn input(&mut self, input: &[u8]) -> bool {
-        for &b in input {
-            if b == b'\r' || b == b'\n' {
-                if self.enter_at.map_or(false, |t| t.elapsed() < ENTER_AGAIN) {
-                    return true;
-                }
-                self.enter_at = Some(Instant::now());
-            }
-        }
-        false
+    fn starred(&self) -> bool {
+        self.star_at.map_or(false, |t| t.elapsed() < ENTER_WITHIN)
     }
 
-    /// Touch: true when a swipe up far enough is let go.
-    pub fn touch(&mut self, t: Touch) -> bool {
-        match t {
-            Touch::Down(_, y) => self.drag = Some((y, 0)),
-            Touch::Move(_, y) => {
-                if let Some((y0, _)) = self.drag {
-                    self.drag = Some((y0, (y0 - y).max(0)));
-                }
+    /// Keys: true when they unlock (* and right after it Enter). A phone's * key may type a
+    /// cursor left without Alt, as on the P1i, so that counts as * too.
+    pub fn input(&mut self, input: &[u8]) -> bool {
+        let mut rest = input;
+        while let Some(&b) = rest.first() {
+            let (star, len) = match rest {
+                [b'*', ..] => (true, 1),
+                [0x1b, b'[' | b'O', b'D', ..] => (true, 3),
+                [0x1b, b'[' | b'O', _, ..] => (false, 3),
+                _ => (false, 1),
+            };
+            if (b == b'\r' || b == b'\n') && self.starred() {
+                return true;
             }
-            Touch::Up(..) => return self.drag.take().map_or(false, |(_, up)| up >= UNLOCK_DRAG),
+            self.star_at = star.then(Instant::now);
+            rest = &rest[len..];
         }
         false
     }
@@ -101,13 +94,11 @@ impl LockScreen {
         let (w, h) = (c.w as i32, c.h as i32);
         c.fill(0, 0, w, h, BG);
         status.draw(c);
-        // the swipe moves the screen up with the finger
-        let up = self.drag.map_or(0, |(_, up)| up.min(UNLOCK_DRAG + 20));
         let tm = local_time();
 
         let clock_w = 4 * DIGIT_W + 2 * DIGIT_GAP + COLON_W;
         let mut x = (w - clock_w) / 2;
-        let y = BAR_H as i32 + 50 - up;
+        let y = BAR_H as i32 + 50;
         let digits = [tm.tm_hour / 10, tm.tm_hour % 10, tm.tm_min / 10, tm.tm_min % 10];
         for (i, d) in digits.into_iter().enumerate() {
             digit(c, x, y, d as u8, FG);
@@ -139,18 +130,40 @@ impl LockScreen {
             centered(c, y + 24, &text, &FONT_6X12, color);
         }
 
-        let hint = if self.enter_at.map_or(false, |t| t.elapsed() < ENTER_AGAIN) {
-            "press Enter again"
-        } else {
-            "swipe up or press Enter twice"
-        };
-        // an arrow over the hint
-        let ax = w / 2;
-        let ay = h - 50 - up;
-        for i in 0..6 {
-            c.fill(ax - i, ay + i, 2 * i + 1, 1, DIM);
-        }
-        c.fill(ax - 1, ay + 6, 3, 8, DIM);
-        centered(c, h - 28 - up, hint, &FONT_6X12, DIM);
+        let (hint, color) = if self.starred() { ("now press Enter", FG) } else { ("press * then Enter", DIM) };
+        centered(c, h - 28, hint, &FONT_6X12, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unlocks(keys: &[&[u8]]) -> bool {
+        let mut l = LockScreen::default();
+        keys.iter().any(|k| l.input(k))
+    }
+
+    #[test]
+    fn star_then_enter_unlocks() {
+        assert!(unlocks(&[b"*", b"\r"]));
+        assert!(unlocks(&[b"\x1b[D", b"\r"]));
+        assert!(unlocks(&[b"\x1b[D\x1b[D\r"])); // held, all read at once
+        assert!(unlocks(&[b"\r", b"x", b"*", b"\r"]));
+    }
+
+    #[test]
+    fn nothing_else_does() {
+        assert!(!unlocks(&[b"\r", b"\r", b"\r"]));
+        assert!(!unlocks(&[b"\r", b"*"]));
+        assert!(!unlocks(&[b"*", b"a", b"\r"]));
+        assert!(!unlocks(&[b"\x1b[C", b"\r"])); // the # key
+        assert!(!unlocks(&[b"\x1b[D\x1b[A\r"]));
+    }
+
+    #[test]
+    fn star_expires() {
+        let mut l = LockScreen { star_at: Instant::now().checked_sub(ENTER_WITHIN) };
+        assert!(!l.input(b"\r"));
     }
 }
