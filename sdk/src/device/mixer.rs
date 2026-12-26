@@ -82,8 +82,13 @@ pub fn find(card: u32, name: &str) -> Option<Control> {
 }
 
 /// The outputs to offer for music and radio among a route control's items, with their
-/// indices. Without the earpiece: it plays 8 kHz mono only, and on the P1i it stands still
+/// indices. Without the routes for calls: they play 8 kHz mono only, and on the P1i stand still
 /// (and the player with it) unless the modem is set up first, as for a call.
 pub fn outputs(items: &[String]) -> Vec<(usize, &str)> {
-    items.iter().map(String::as_str).enumerate().filter(|(_, name)| *name != "Earpiece").collect()
+    items
+        .iter()
+        .map(String::as_str)
+        .enumerate()
+        .filter(|(_, name)| !matches!(*name, "Earpiece" | "Speakerphone"))
+        .collect()
 }
