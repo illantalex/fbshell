@@ -147,8 +147,9 @@ fn sound(f: &mut Frame) {
     if let Some(r) = mixer::find(0, ROUTE) {
         if let Kind::Enumerated { items } = r.kind {
             f.label(2, 9, "Output", t.fg);
-            let cols = Rect::new(2, 11, 36, 3).columns(items.len().max(1) as u16, 2);
-            for (i, (name, rect)) in items.iter().zip(cols).enumerate() {
+            let outputs = mixer::outputs(&items);
+            let cols = Rect::new(2, 11, 36, 3).columns(outputs.len().max(1) as u16, 2);
+            for ((i, name), rect) in outputs.into_iter().zip(cols) {
                 if f.toggle(rect, name, r.value == i as i64) {
                     let _ = mixer::set(0, ROUTE, name);
                 }

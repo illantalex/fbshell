@@ -271,9 +271,10 @@ fn main() -> std::io::Result<()> {
         }
         if let Some(r) = &mut route {
             if let Kind::Enumerated { items } = r.kind.clone() {
-                let cols = Rect::new(20, 19, 19, 3).columns(items.len().max(1) as u16, 1);
-                for (i, (name, rect)) in items.iter().zip(cols).enumerate() {
-                    let short = if name.starts_with("Head") { "Phones" } else { name.as_str() };
+                let outputs = mixer::outputs(&items);
+                let cols = Rect::new(20, 19, 19, 3).columns(outputs.len().max(1) as u16, 1);
+                for ((i, name), rect) in outputs.into_iter().zip(cols) {
+                    let short = if name.starts_with("Head") { "Phones" } else { name };
                     if f.toggle(rect, short, r.value == i as i64) && mixer::set(0, ROUTE, name).is_ok() {
                         r.value = i as i64;
                     }

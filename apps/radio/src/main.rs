@@ -96,8 +96,9 @@ fn main() -> std::io::Result<()> {
         // output: the card's route control (Speaker / Headphones on the P1i)
         if let Some(rc) = &mut route {
             if let Kind::Enumerated { items } = rc.kind.clone() {
-                let cols = Rect::new(2, 19, 36, 2).columns(items.len().max(1) as u16, 2);
-                for (i, (name, rect)) in items.iter().zip(cols).enumerate() {
+                let outputs = mixer::outputs(&items);
+                let cols = Rect::new(2, 19, 36, 2).columns(outputs.len().max(1) as u16, 2);
+                for ((i, name), rect) in outputs.into_iter().zip(cols) {
                     if f.toggle(rect, name, rc.value == i as i64) && mixer::set(0, ROUTE, name).is_ok() {
                         rc.value = i as i64;
                     }
