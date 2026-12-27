@@ -91,6 +91,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fbshell-recorder"
+version = "0.1.0"
+dependencies = [
+ "fbshell-sdk",
+ "libc",
+]
+
+[[package]]
 name = "fbshell-sdk"
 version = "0.1.0"
 dependencies = [

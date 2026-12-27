@@ -4,6 +4,7 @@
 pub mod mixer;
 pub mod power;
 pub mod radio;
+pub mod sound;
 pub mod sysfs;
 pub mod timezone;
 pub mod wifi;
