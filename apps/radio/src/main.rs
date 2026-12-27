@@ -1,5 +1,6 @@
 //! FM radio: the V4L2 tuner (/dev/radio0) with seek, fine tuning, signal and volume. The
 //! last station is remembered in ~/.config/fbshell/radio. The headset cable is the antenna.
+//! Records what is playing, 48 kHz stereo, to where the sound recorder has its recordings.
 //!
 //! Where the card has an "Audio Source" control (the P1i's audio DSP, after a handover with
 //! Symbian's FM radio playing), it is switched to FM while the app runs; without one the
@@ -7,7 +8,9 @@
 
 use fbshell_sdk::device::mixer::{self, Kind};
 use fbshell_sdk::device::radio::Radio;
-use fbshell_sdk::ui::{App, Flow, Frame, Rect};
+use fbshell_sdk::device::opus;
+use fbshell_sdk::device::sound::{self, Format, Recorder, Recording};
+use fbshell_sdk::ui::{fit, App, Flow, Frame, Rect};
 use std::fs;
 use std::time::Duration;
 
@@ -17,6 +20,22 @@ const ROUTE: &str = "Playback Route";
 
 fn config() -> String {
     format!("{}/.config/fbshell/radio", std::env::var("HOME").unwrap_or_else(|_| "/root".into()))
+}
+
+fn time(s: f32) -> String {
+    let s = s as u32;
+    if s < 3600 {
+        format!("{}:{:02}", s / 60, s % 60)
+    } else {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    }
+}
+
+fn record(freq: f64) -> std::io::Result<Recorder> {
+    let format = if opus::available() { Format::Opus } else { Format::Wav };
+    let name = format!("FM {freq:.1} {}.{}", sound::stamp(), format.extension());
+    let how = Recording { card: 0, rate: 48000, channels: 2, format, before: None, after: None };
+    Recorder::start(&sound::recordings_folder().join(name), how)
 }
 
 fn main() -> std::io::Result<()> {
@@ -37,6 +56,9 @@ fn main() -> std::io::Result<()> {
     let mut seeking: Option<bool> = None;
     let mut freq = radio.as_ref().ok().and_then(|r| r.frequency().ok()).unwrap_or(0.0);
     let mut signal = radio.as_ref().map(|r| r.signal()).unwrap_or_default();
+
+    let mut recorder: Option<Recorder> = None;
+    let mut message = String::new();
 
     App::new()?.tick(Duration::from_millis(1000)).run(|f: &mut Frame| {
         f.header("FM radio");
@@ -76,12 +98,31 @@ fn main() -> std::io::Result<()> {
         if f.button(row[1], "Seek >>") {
             seeking = Some(true);
         }
-        let row = Rect::new(2, 13, 36, 3).columns(2, 2);
+        let row = Rect::new(2, 13, 36, 3).columns(if has_source { 3 } else { 2 }, 2);
         if f.button(row[0], "- 0.1") {
             retune = Some(freq - 0.1);
         }
-        if f.button(row[1], "+ 0.1") {
+        if has_source {
+            let label = match &recorder {
+                Some(r) if r.stopping() => "Saving",
+                Some(_) => "Stop",
+                None => "Record",
+            };
+            if f.button(row[1], label) {
+                match &recorder {
+                    Some(r) => r.stop(),
+                    None => match record(freq) {
+                        Ok(r) => recorder = Some(r),
+                        Err(e) => message = format!("Cannot record: {e}"),
+                    },
+                }
+            }
+        }
+        if f.button(row[row.len() - 1], "+ 0.1") {
             retune = Some(freq + 0.1);
+        }
+        if let Some(r) = recorder.take_if(|r| r.finished()) {
+            message = r.error().unwrap_or_else(|| format!("Saved, {}", time(r.seconds())));
         }
         if let Some(mhz) = retune {
             let _ = r.tune(mhz);
@@ -110,9 +151,15 @@ fn main() -> std::io::Result<()> {
             f.request_frame();
         } else if !has_source {
             f.label_centered(Rect::new(0, 22, 40, 1), "no FM audio path on this card", t.dim);
+        } else if let Some(r) = &recorder {
+            f.label_centered(Rect::new(0, 22, 40, 1), &format!("Recording {}", time(r.seconds())), t.bad);
+        } else {
+            f.label_centered(Rect::new(0, 22, 40, 1), &fit(&message, 38), t.fg);
         }
         Flow::Continue
     })?;
+    // ends a recording: the source cannot be changed during one
+    drop(recorder);
     if let Ok(r) = &radio {
         let _ = r.set_muted(true);
     }

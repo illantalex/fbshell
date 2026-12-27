@@ -18,13 +18,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const CONF: &str = "/etc/fbshell/recorder.conf";
-const CARD: &str = "/media/card";
 
 #[derive(Default, Debug, PartialEq)]
 struct Conf {
     before: Option<String>,
     after: Option<String>,
-    folder: Option<PathBuf>,
 }
 
 fn parse_conf(text: &str) -> Conf {
@@ -38,20 +36,10 @@ fn parse_conf(text: &str) -> Conf {
         match name.trim() {
             "before" => c.before = Some(value.into()),
             "after" => c.after = Some(value.into()),
-            "folder" => c.folder = Some(value.into()),
             _ => {}
         }
     }
     c
-}
-
-/// On the memory card if one is mounted, else in the home folder.
-fn default_folder() -> PathBuf {
-    let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
-    if mounts.lines().any(|l| l.split(' ').nth(1) == Some(CARD)) {
-        return Path::new(CARD).join("Recordings");
-    }
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".into())).join("Recordings")
 }
 
 struct Item {
@@ -94,18 +82,6 @@ fn size(bytes: u64) -> String {
     }
 }
 
-/// "2026-12-27 19.05.12": the local time, as a name FAT takes too
-fn stamp() -> String {
-    let mut buf = [0u8; 64];
-    let n = unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now, &mut tm);
-        libc::strftime(buf.as_mut_ptr().cast(), buf.len(), c"%Y-%m-%d %H.%M.%S".as_ptr(), &tm)
-    };
-    String::from_utf8_lossy(&buf[..n]).into_owned()
-}
-
 /// Seconds that still fit into the folder's file system
 fn room(folder: &Path, bytes_per_second: u32) -> Option<f32> {
     let existing = folder.ancestors().find(|p| p.exists())?;
@@ -144,7 +120,7 @@ enum Page {
 
 fn main() -> std::io::Result<()> {
     let conf = parse_conf(&fs::read_to_string(CONF).unwrap_or_default());
-    let folder = conf.folder.clone().unwrap_or_else(default_folder);
+    let folder = sound::recordings_folder();
     let rates = sound::capture_rates(0);
     let mut rate = rates.first().copied().unwrap_or(8000);
     let mut format = if opus::available() { Format::Opus } else { Format::Wav };
@@ -193,7 +169,7 @@ fn main() -> std::io::Result<()> {
             bar(f, Rect::new(2, 11, 36, 1), r.level(), t.accent);
             let name = r.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             f.label_centered(Rect::new(0, 13, 40, 1), &fit(&name, 38), t.dim);
-            if let Some(s) = room(&folder, format.bytes_per_second(rate)) {
+            if let Some(s) = room(&folder, format.bytes_per_second(rate, 1)) {
                 f.label_centered(Rect::new(0, 21, 40, 1), &format!("{} kHz, room for {}", rate / 1000, time(s)), t.dim);
             }
             return Flow::Continue;
@@ -266,10 +242,11 @@ fn main() -> std::io::Result<()> {
                 let b = Rect::new(1, 14, 38, 3).columns(4, 1);
                 if f.button(b[0], "Record") {
                     playing = None;
-                    let path = folder.join(format!("{}.{}", stamp(), format.extension()));
+                    let path = folder.join(format!("{}.{}", sound::stamp(), format.extension()));
                     let how = Recording {
                         card: 0,
                         rate,
+                        channels: 1,
                         format,
                         before: conf.before.clone(),
                         after: conf.after.clone(),
@@ -360,7 +337,7 @@ mod tests {
     #[test]
     fn conf() {
         let c = parse_conf("# before = no\nbefore = a b=c\n after=d\nfolder =\n");
-        assert_eq!(c, Conf { before: Some("a b=c".into()), after: Some("d".into()), folder: None });
+        assert_eq!(c, Conf { before: Some("a b=c".into()), after: Some("d".into()) });
     }
 
     #[test]

@@ -32,7 +32,7 @@ Built with the SDK below, in `apps/`:
 | App | What it does |
 |---|---|
 | `fbshell-music` | Plays the MP3s (mpg123, with pause and position) and tracker modules (xmp) in `~/Music` and the card's `Music` folder; plays on in the background and moves to the next track; volume and output (speaker / headphones) |
-| `fbshell-radio` | FM tuner (`/dev/radio0`, V4L2): seek, fine tuning, signal, stereo, volume; remembers the station. Switches the card's `Audio Source` control to FM where there is one (the P1i after a handover with Symbian's FM radio playing) |
+| `fbshell-radio` | FM tuner (`/dev/radio0`, V4L2): seek, fine tuning, signal, stereo, volume; remembers the station; records what is playing, in 48 kHz stereo (43 MB an hour as Opus), next to the sound recorder's files. Switches the card's `Audio Source` control to FM where there is one (the P1i after a handover with Symbian's FM radio playing) |
 | `fbshell-recorder` | Records the microphone (`arecord`) into Opus files, or WAV files if chosen or without `libopus0`, in the card's `Recordings` folder or `~/Recordings`: time, level, the room left; plays (`aplay`), renames and deletes them; offers the sample rates the sound card has (of 8, 16 and 48 kHz). An hour takes 7, 15 or 29 MB as Opus, 58, 115 or 346 MB as WAV. `/etc/fbshell/recorder.conf` can name commands that switch the microphone on and off (`examples/recorder-p1i.conf`) |
 | `fbshell-flashlight` | The torch / flash LED on and off, with its brightness; off when closed |
 | `fbshell-settings` | Display and keypad light, sound volume and output, Wi-Fi (on/off, networks, password, DHCP, power save), time zone, about the phone |

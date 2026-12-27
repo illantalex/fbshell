@@ -66,11 +66,17 @@ pub fn available() -> bool {
 }
 
 /// The bit rate recordings are made with.
-pub fn bitrate(rate: u32) -> u32 {
-    match rate {
+pub fn bitrate(rate: u32, channels: u16) -> u32 {
+    let mono = match rate {
         ..=8000 => 16000,
         ..=16000 => 32000,
         _ => 64000,
+    };
+    // the two channels of a stereo sound have much in common
+    if channels == 2 {
+        mono * 3 / 2
+    } else {
+        mono
     }
 }
 
@@ -81,27 +87,28 @@ fn invalid(text: &str) -> io::Error {
 struct Encoder {
     lib: &'static Lib,
     state: *mut c_void,
+    channels: u16,
 }
 
 // The state is only used through &mut
 unsafe impl Send for Encoder {}
 
 impl Encoder {
-    fn new(rate: u32) -> io::Result<Encoder> {
+    fn new(rate: u32, channels: u16) -> io::Result<Encoder> {
         let lib = lib().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "libopus is not installed"))?;
         // Above telephone quality the mode without the speech model: on an ARM926 it takes half
         // the time, and it does not care what the sound is.
         let app = if rate <= 8000 { APP_VOIP } else { APP_LOWDELAY };
         let mut error: c_int = 0;
-        let state = unsafe { (lib.create)(rate as i32, 1, app, &mut error) };
+        let state = unsafe { (lib.create)(rate as i32, channels as c_int, app, &mut error) };
         if state.is_null() || error != 0 {
             return Err(invalid("libopus does not take this rate"));
         }
         unsafe {
-            (lib.ctl)(state, SET_BITRATE, bitrate(rate) as c_int);
+            (lib.ctl)(state, SET_BITRATE, bitrate(rate, channels) as c_int);
             (lib.ctl)(state, SET_COMPLEXITY, COMPLEXITY);
         }
-        Ok(Encoder { lib, state })
+        Ok(Encoder { lib, state, channels })
     }
 
     fn lookahead(&self) -> u32 {
@@ -112,8 +119,9 @@ impl Encoder {
 
     fn encode(&mut self, frame: &[i16]) -> io::Result<Vec<u8>> {
         let mut out = vec![0u8; 1500];
+        let samples = frame.len() / self.channels as usize;
         let n = unsafe {
-            (self.lib.encode)(self.state, frame.as_ptr(), frame.len() as c_int, out.as_mut_ptr(), out.len() as i32)
+            (self.lib.encode)(self.state, frame.as_ptr(), samples as c_int, out.as_mut_ptr(), out.len() as i32)
         };
         if n < 0 {
             return Err(invalid("libopus cannot encode this"));
@@ -195,30 +203,33 @@ impl<W: Write> Pages<W> {
     }
 }
 
-/// Encodes mono samples into an Ogg Opus stream, a page a second. What is written is playable
+/// Encodes samples (of two channels: left, right, ...) into an Ogg Opus stream, a page a second. What is written is playable
 /// at any time.
 pub struct Writer<W: Write> {
     pages: Pages<W>,
     encoder: Encoder,
     rate: u32,
-    /// samples of a packet
+    channels: u16,
+    /// samples of a packet, of all channels
     frame: usize,
     rest: Vec<i16>,
-    /// samples taken, and samples in packets
+    /// samples taken and in packets, of each channel
     taken: u64,
     encoded: u64,
     lookahead: u32,
 }
 
 impl<W: Write> Writer<W> {
-    pub fn new(out: W, rate: u32) -> io::Result<Writer<W>> {
-        let encoder = Encoder::new(rate)?;
+    /// `channels`: 1 or 2
+    pub fn new(out: W, rate: u32, channels: u16) -> io::Result<Writer<W>> {
+        let encoder = Encoder::new(rate, channels)?;
         let lookahead = encoder.lookahead();
         let serial = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(1, |d| d.as_secs() as u32 ^ d.subsec_nanos());
         let mut pages = Pages { out, serial, number: 0, lacing: Vec::new(), data: Vec::new(), packets: 0 };
-        let mut head = b"OpusHead\x01\x01".to_vec();
+        let mut head = b"OpusHead\x01".to_vec();
+        head.push(channels as u8);
         head.extend_from_slice(&((lookahead * (48000 / rate)) as u16).to_le_bytes());
         head.extend_from_slice(&rate.to_le_bytes());
         head.extend_from_slice(&[0; 3]); // no gain, one stream
@@ -231,7 +242,8 @@ impl<W: Write> Writer<W> {
         tags.extend_from_slice(&0u32.to_le_bytes());
         pages.add(&tags);
         pages.write(0, 0)?;
-        Ok(Writer { pages, encoder, rate, frame: rate as usize / 50, rest: Vec::new(), taken: 0, encoded: 0, lookahead })
+        let frame = rate as usize / 50 * channels as usize;
+        Ok(Writer { pages, encoder, rate, channels, frame, rest: Vec::new(), taken: 0, encoded: 0, lookahead })
     }
 
     fn packet(&mut self, samples: &[i16]) -> io::Result<()> {
@@ -240,12 +252,12 @@ impl<W: Write> Writer<W> {
             self.pages.write(0, self.encoded * (48000 / self.rate) as u64)?;
         }
         self.pages.add(&p);
-        self.encoded += samples.len() as u64;
+        self.encoded += samples.len() as u64 / self.channels as u64;
         Ok(())
     }
 
     pub fn write(&mut self, samples: &[i16]) -> io::Result<()> {
-        self.taken += samples.len() as u64;
+        self.taken += samples.len() as u64 / self.channels as u64;
         self.rest.extend_from_slice(samples);
         let rest = std::mem::take(&mut self.rest);
         let mut frames = rest.chunks_exact(self.frame);
@@ -352,12 +364,13 @@ pub fn info(path: &Path) -> Option<(u32, u16, u64)> {
     Some((h.rate, h.channels as u16, end.saturating_sub(h.skip as u64)))
 }
 
-/// Decodes an Ogg Opus file to mono samples.
+/// Decodes an Ogg Opus file to samples, of two channels: left, right, ...
 pub struct Reader {
     packets: Packets<BufReader<File>>,
     lib: &'static Lib,
     state: *mut c_void,
     pub rate: u32,
+    pub channels: u16,
     skip: usize,
     left: u64,
 }
@@ -374,22 +387,23 @@ impl Reader {
         packets.packet().ok_or_else(|| invalid("nothing in the file"))?; // the tags
         let rate = if RATES.contains(&h.rate) { h.rate } else { 48000 };
         let mut error: c_int = 0;
-        // mixes stereo down by itself
-        let state = unsafe { (lib.create_decoder)(rate as i32, 1, &mut error) };
+        let channels = if h.channels == 2 { 2 } else { 1 };
+        let state = unsafe { (lib.create_decoder)(rate as i32, channels as c_int, &mut error) };
         if state.is_null() || error != 0 {
             return Err(invalid("libopus cannot decode this"));
         }
         let step = 48000 / rate;
-        Ok(Reader { packets, lib, state, rate, skip: (h.skip as u32 / step) as usize, left: samples / step as u64 })
+        Ok(Reader { packets, lib, state, rate, channels, skip: (h.skip as u32 / step) as usize, left: samples / step as u64 })
     }
 
     /// The next samples; None at the end.
     pub fn read(&mut self) -> Option<Vec<i16>> {
-        let mut out = vec![0i16; LONGEST];
+        let ch = self.channels as usize;
+        let mut out = vec![0i16; LONGEST * ch];
         while self.left > 0 {
             let p = self.packets.packet()?;
             let n = unsafe {
-                (self.lib.decode)(self.state, p.as_ptr(), p.len() as i32, out.as_mut_ptr(), out.len() as c_int, 0)
+                (self.lib.decode)(self.state, p.as_ptr(), p.len() as i32, out.as_mut_ptr(), LONGEST as c_int, 0)
             };
             let n = n.max(0) as usize; // a damaged packet: go on with the next
             let from = self.skip.min(n);
@@ -397,7 +411,7 @@ impl Reader {
             let len = ((n - from) as u64).min(self.left) as usize;
             self.left -= len as u64;
             if len > 0 {
-                return Some(out[from..from + len].to_vec());
+                return Some(out[from * ch..(from + len) * ch].to_vec());
             }
         }
         None
@@ -442,6 +456,31 @@ mod tests {
         assert_eq!(std::iter::from_fn(|| r.packet()).count(), 4);
     }
 
+    /// The channels stay apart, and in their order
+    #[test]
+    fn stereo() {
+        if !available() {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("fbshell-{}-stereo.opus", std::process::id()));
+        // left: a tone, right: silence
+        let sound: Vec<i16> = (0..48000)
+            .flat_map(|i| [((i as f32 / 48000.0 * 440.0 * std::f32::consts::TAU).sin() * 8000.0) as i16, 0])
+            .collect();
+        let mut w = Writer::new(File::create(&path).unwrap(), 48000, 2).unwrap();
+        for part in sound.chunks(778) {
+            w.write(part).unwrap();
+        }
+        w.finish().unwrap();
+        let i = info(&path);
+        let mut r = Reader::open(&path).unwrap();
+        let back: Vec<i16> = std::iter::from_fn(|| r.read()).flatten().collect();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((i, r.channels, back.len()), (Some((48000, 2, 48000)), 2, sound.len()));
+        let level = |n: usize| back.iter().skip(n).step_by(2).map(|x| (*x as f64).powi(2)).sum::<f64>() / 48000.0;
+        assert!((level(0).sqrt() - 5657.0).abs() < 600.0 && level(1).sqrt() < 300.0);
+    }
+
     /// A tone through the encoder and back, at the same place and as long as before
     #[test]
     fn there_and_back() {
@@ -459,7 +498,7 @@ mod tests {
                     if (1.0..2.0).contains(&t) { ((t * 440.0 * std::f32::consts::TAU).sin() * 8000.0) as i16 } else { 0 }
                 })
                 .collect();
-            let mut w = Writer::new(File::create(&path).unwrap(), rate).unwrap();
+            let mut w = Writer::new(File::create(&path).unwrap(), rate, 1).unwrap();
             for part in tone.chunks(777) {
                 w.write(part).unwrap();
             }
