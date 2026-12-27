@@ -12,4 +12,8 @@ RUN curl -sSf https://sh.rustup.rs | CARGO_HOME=/opt/cargo sh -s -- -y --no-modi
 	--profile minimal --default-toolchain stable --target armv5te-unknown-linux-gnueabi \
 	&& chmod -R a+rX /opt/rustup /opt/cargo
 
+# for the tests only: fbshell loads it at run time if it is there
+RUN apt-get update && apt-get install -y --no-install-recommends libopus0 \
+	&& rm -rf /var/lib/apt/lists/*
+
 WORKDIR /src

@@ -1,4 +1,5 @@
-//! Sound recorder: the microphone into WAV files, with a list to play, rename and delete them.
+//! Sound recorder: the microphone into Opus files (WAV without libopus, or if chosen), with a
+//! list to play, rename and delete them.
 //! Records on in the background (fbshell's Home) and with the display off. The rates offered
 //! are the sound card's.
 //!
@@ -7,7 +8,8 @@
 //! the recordings go.
 
 use fbshell_sdk::device::mixer::{self, Kind};
-use fbshell_sdk::device::sound::{self, Playing, Recorder, Recording};
+use fbshell_sdk::device::opus;
+use fbshell_sdk::device::sound::{self, Format, Playing, Recorder, Recording};
 use fbshell_sdk::ui::{fit, App, Flow, Frame, Rect};
 use std::ffi::CString;
 use std::fs;
@@ -63,11 +65,12 @@ fn scan(folder: &Path) -> Vec<Item> {
     let mut v: Vec<(SystemTime, Item)> = Vec::new();
     for e in fs::read_dir(folder).into_iter().flatten().flatten() {
         let path = e.path();
-        if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")) {
+        if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav") || x.eq_ignore_ascii_case("opus")) {
             continue;
         }
-        let (Ok(meta), Some(info)) = (e.metadata(), sound::wav_info(&path)) else { continue };
-        let detail = format!("{}  {} kHz  {}", time(info.seconds), info.rate / 1000, size(meta.len()));
+        let (Ok(meta), Some(info)) = (e.metadata(), sound::info(&path)) else { continue };
+        let format = if info.format == Format::Opus { "Opus" } else { "WAV" };
+        let detail = format!("{}  {} kHz {format}  {}", time(info.seconds), info.rate / 1000, size(meta.len()));
         let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         v.push((meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), Item { path, name, seconds: info.seconds, detail }));
     }
@@ -104,18 +107,18 @@ fn stamp() -> String {
 }
 
 /// Seconds that still fit into the folder's file system
-fn room(folder: &Path, rate: u32) -> Option<f32> {
+fn room(folder: &Path, bytes_per_second: u32) -> Option<f32> {
     let existing = folder.ancestors().find(|p| p.exists())?;
     let c = CString::new(existing.as_os_str().as_bytes()).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
         return None;
     }
-    Some((st.f_bavail as f64 * st.f_frsize as f64 / (2.0 * rate as f64)) as f32)
+    Some((st.f_bavail as f64 * st.f_frsize as f64 / bytes_per_second as f64) as f32)
 }
 
 /// A new name for a recording as a file name, or why it cannot be one.
-fn file_name(name: &str) -> Result<String, &'static str> {
+fn file_name(name: &str, extension: &str) -> Result<String, &'static str> {
     let name = name.trim().trim_end_matches('.');
     if name.is_empty() || name.starts_with('.') {
         return Err("Not a name");
@@ -123,7 +126,7 @@ fn file_name(name: &str) -> Result<String, &'static str> {
     if name.chars().any(|c| c.is_control() || "/\\:*?\"<>|".contains(c)) {
         return Err("Not allowed: / \\ : * ? \" < > |");
     }
-    Ok(format!("{name}.wav"))
+    Ok(format!("{name}.{extension}"))
 }
 
 fn bar(f: &mut Frame, r: Rect, part: f32, color: fbshell_sdk::ui::Color) {
@@ -144,6 +147,7 @@ fn main() -> std::io::Result<()> {
     let folder = conf.folder.clone().unwrap_or_else(default_folder);
     let rates = sound::capture_rates(0);
     let mut rate = rates.first().copied().unwrap_or(8000);
+    let mut format = if opus::available() { Format::Opus } else { Format::Wav };
     let volume_ctl = mixer::volume(0);
     let mut volume = volume_ctl.as_ref().map_or(0, |c| c.value);
 
@@ -189,7 +193,7 @@ fn main() -> std::io::Result<()> {
             bar(f, Rect::new(2, 11, 36, 1), r.level(), t.accent);
             let name = r.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             f.label_centered(Rect::new(0, 13, 40, 1), &fit(&name, 38), t.dim);
-            if let Some(s) = room(&folder, rate) {
+            if let Some(s) = room(&folder, format.bytes_per_second(rate)) {
                 f.label_centered(Rect::new(0, 21, 40, 1), &format!("{} kHz, room for {}", rate / 1000, time(s)), t.dim);
             }
             return Flow::Continue;
@@ -230,7 +234,8 @@ fn main() -> std::io::Result<()> {
                 let b = Rect::new(2, 11, 36, 3).columns(2, 2);
                 if f.button(b[0], "Rename") || entered {
                     let old = &list[sel].path;
-                    let result = file_name(name).map_err(str::to_string).and_then(|n| {
+                    let extension = old.extension().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+                    let result = file_name(name, &extension).map_err(str::to_string).and_then(|n| {
                         let new = old.with_file_name(n);
                         if &new == old {
                             return Ok(());
@@ -261,10 +266,11 @@ fn main() -> std::io::Result<()> {
                 let b = Rect::new(1, 14, 38, 3).columns(4, 1);
                 if f.button(b[0], "Record") {
                     playing = None;
-                    let path = folder.join(format!("{}.wav", stamp()));
+                    let path = folder.join(format!("{}.{}", stamp(), format.extension()));
                     let how = Recording {
                         card: 0,
                         rate,
+                        format,
                         before: conf.before.clone(),
                         after: conf.after.clone(),
                     };
@@ -322,11 +328,18 @@ fn main() -> std::io::Result<()> {
                 }
                 if rates.is_empty() {
                     f.label(1, 20, "The sound card cannot record", t.bad);
-                } else if rates.len() > 1 {
-                    for (r, rect) in rates.iter().zip(Rect::new(1, 20, 38, 3).columns(rates.len() as u16, 1)) {
-                        if f.toggle(rect, &format!("{} kHz", r / 1000), rate == *r) {
+                } else {
+                    // the rates if there is a choice, and Opus or not
+                    let choice = if rates.len() > 1 { &rates[..] } else { &[] };
+                    let count = choice.len() + opus::available() as usize;
+                    let r = Rect::new(1, 20, 38, 3).columns(count.max(1) as u16, 1);
+                    for (r, rect) in choice.iter().zip(&r) {
+                        if f.toggle(*rect, &format!("{} kHz", r / 1000), rate == *r) {
                             rate = *r;
                         }
+                    }
+                    if opus::available() && f.toggle(r[count - 1], "Opus", format == Format::Opus) {
+                        format = if format == Format::Opus { Format::Wav } else { Format::Opus };
                     }
                 }
             }
@@ -352,8 +365,8 @@ mod tests {
 
     #[test]
     fn names() {
-        assert_eq!(file_name(" Song 1. "), Ok("Song 1.wav".into()));
-        assert!(file_name("a/b").is_err() && file_name(" ").is_err() && file_name("..").is_err());
+        assert_eq!(file_name(" Song 1. ", "opus"), Ok("Song 1.opus".into()));
+        assert!(["a/b", " ", ".."].iter().all(|n| file_name(n, "wav").is_err()));
     }
 
     #[test]

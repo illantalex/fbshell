@@ -33,7 +33,7 @@ Built with the SDK below, in `apps/`:
 |---|---|
 | `fbshell-music` | Plays the MP3s (mpg123, with pause and position) and tracker modules (xmp) in `~/Music` and the card's `Music` folder; plays on in the background and moves to the next track; volume and output (speaker / headphones) |
 | `fbshell-radio` | FM tuner (`/dev/radio0`, V4L2): seek, fine tuning, signal, stereo, volume; remembers the station. Switches the card's `Audio Source` control to FM where there is one (the P1i after a handover with Symbian's FM radio playing) |
-| `fbshell-recorder` | Records the microphone into WAV files (`arecord`), in the card's `Recordings` folder or `~/Recordings`: time, level, the room left; plays (`aplay`), renames and deletes them; offers the sample rates the sound card has (of 8, 16 and 48 kHz). `/etc/fbshell/recorder.conf` can name commands that switch the microphone on and off (`examples/recorder-p1i.conf`) |
+| `fbshell-recorder` | Records the microphone (`arecord`) into Opus files, or WAV files if chosen or without `libopus0`, in the card's `Recordings` folder or `~/Recordings`: time, level, the room left; plays (`aplay`), renames and deletes them; offers the sample rates the sound card has (of 8, 16 and 48 kHz). An hour takes 7, 15 or 29 MB as Opus, 58, 115 or 346 MB as WAV. `/etc/fbshell/recorder.conf` can name commands that switch the microphone on and off (`examples/recorder-p1i.conf`) |
 | `fbshell-flashlight` | The torch / flash LED on and off, with its brightness; off when closed |
 | `fbshell-settings` | Display and keypad light, sound volume and output, Wi-Fi (on/off, networks, password, DHCP, power save), time zone, about the phone |
 
@@ -50,7 +50,7 @@ The `fbshell-sdk` crate (`sdk/`) makes such programs phone apps in a few lines:
   fields, large digits. The keypad moves the focus (arrows, jog dial), Enter activates,
   touch acts directly, Back (Ctrl-C) closes the app or goes up a page.
 - `device`: the hardware through standard Linux interfaces: backlight and LEDs (sysfs), ALSA
-  mixer controls, WAV recording and playing, a V4L2 FM tuner, Wi-Fi through
+  mixer controls, WAV and Opus recording and playing, a V4L2 FM tuner, Wi-Fi through
   wpa_supplicant, the time zone.
 
 ```rust

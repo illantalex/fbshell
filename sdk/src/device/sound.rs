@@ -1,5 +1,6 @@
-//! Recording and playing WAV files, through `arecord` and `aplay` (alsa-utils).
+//! Recording and playing WAV and Opus files, through `arecord` and `aplay` (alsa-utils).
 
+use super::opus;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -56,16 +57,49 @@ fn wav_header(rate: u32, data: u32) -> [u8; HEADER] {
     h
 }
 
-/// What a WAV file holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Format {
+    #[default]
+    Wav,
+    /// if [`opus::available`]
+    Opus,
+}
+
+impl Format {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Format::Wav => "wav",
+            Format::Opus => "opus",
+        }
+    }
+
+    /// About how much a second of a recording takes
+    pub fn bytes_per_second(self, rate: u32) -> u32 {
+        match self {
+            Format::Wav => 2 * rate,
+            Format::Opus => opus::bitrate(rate) / 8 + 80, // and the Ogg pages
+        }
+    }
+}
+
+/// What a sound file holds.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WavInfo {
+pub struct Info {
+    pub format: Format,
     pub rate: u32,
     pub channels: u16,
     pub seconds: f32,
 }
 
-/// Read a PCM WAV file's header; None if it is something else.
-pub fn wav_info(path: &Path) -> Option<WavInfo> {
+/// What a WAV or Opus file holds; None if it is something else.
+pub fn info(path: &Path) -> Option<Info> {
+    wav_info(path).or_else(|| {
+        let (rate, channels, samples) = opus::info(path)?;
+        Some(Info { format: Format::Opus, rate, channels, seconds: samples as f32 / 48000.0 })
+    })
+}
+
+fn wav_info(path: &Path) -> Option<Info> {
     let mut f = File::open(path).ok()?;
     let size = f.metadata().ok()?.len();
     let mut riff = [0u8; 12];
@@ -88,7 +122,7 @@ pub fn wav_info(path: &Path) -> Option<WavInfo> {
         } else if &c[0..4] == b"data" {
             let left = size - f.stream_position().ok()?.min(size);
             return (per_sec > 0)
-                .then(|| WavInfo { rate, channels, seconds: len.min(left) as f32 / per_sec as f32 });
+                .then(|| Info { format: Format::Wav, rate, channels, seconds: len.min(left) as f32 / per_sec as f32 });
         } else {
             f.seek(SeekFrom::Current((len + (len & 1)) as i64)).ok()?;
         }
@@ -100,6 +134,7 @@ pub fn wav_info(path: &Path) -> Option<WavInfo> {
 pub struct Recording {
     pub card: u32,
     pub rate: u32,
+    pub format: Format,
     /// commands (`/bin/sh -c`) before and after, for phones whose microphone has to be
     /// switched on
     pub before: Option<String>,
@@ -116,7 +151,7 @@ struct Shared {
     error: Mutex<Option<String>>,
 }
 
-/// A recording into a WAV file, in the background. The file is valid at any time, at most a
+/// A recording into a file, in the background. The file is valid at any time, at most a
 /// few seconds behind. Dropping it stops the recording and waits until the file is complete.
 pub struct Recorder {
     pub path: PathBuf,
@@ -137,12 +172,58 @@ fn shell(command: &Option<String>) -> Result<(), String> {
     }
 }
 
-/// Copy samples from `input` to `file` until the end or `stop`, the header kept up to date.
-fn copy(input: &mut impl Read, file: &mut File, rate: u32, s: &Shared, mut stop: impl FnMut()) -> io::Result<()> {
+/// The file a recording goes into
+enum Output {
+    Wav { file: File, rate: u32, data: u32, saved: Instant },
+    Opus(opus::Writer<File>),
+}
+
+impl Output {
+    fn new(mut file: File, rate: u32, format: Format) -> io::Result<Output> {
+        Ok(match format {
+            Format::Wav => {
+                file.write_all(&wav_header(rate, 0))?;
+                Output::Wav { file, rate, data: 0, saved: Instant::now() }
+            }
+            Format::Opus => Output::Opus(opus::Writer::new(file, rate)?),
+        })
+    }
+
+    /// `bytes`: whole samples
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Output::Wav { file, rate, data, saved } => {
+                file.write_all(bytes)?;
+                *data += bytes.len() as u32;
+                if saved.elapsed() > Duration::from_secs(5) {
+                    update(file, *rate, *data)?;
+                    *saved = Instant::now();
+                }
+                Ok(())
+            }
+            Output::Opus(w) => {
+                let v: Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+                w.write(&v)
+            }
+        }
+    }
+
+    fn finish(self) -> io::Result<()> {
+        match self {
+            Output::Wav { mut file, rate, data, .. } => {
+                update(&mut file, rate, data)?;
+                file.sync_all()
+            }
+            Output::Opus(w) => w.finish()?.sync_all(),
+        }
+    }
+}
+
+/// Copy samples from `input` to `out` until the end or `stop`.
+fn copy(input: &mut impl Read, out: &mut Output, s: &Shared, mut stop: impl FnMut()) -> io::Result<()> {
     let mut buf = vec![0u8; 4096];
     let (mut data, mut have) = (0u32, 0usize);
     let mut stopping = false;
-    let mut saved = Instant::now();
     loop {
         if !stopping && s.stop.load(Ordering::Relaxed) {
             stopping = true;
@@ -150,11 +231,11 @@ fn copy(input: &mut impl Read, file: &mut File, rate: u32, s: &Shared, mut stop:
         }
         let n = input.read(&mut buf[have..])?;
         if n == 0 {
-            break;
+            return Ok(());
         }
         have += n;
         let whole = have & !1;
-        // a WAV file ends at 4 GB
+        // a WAV file ends at 4 GB, 12 hours at 48 kHz, and an Opus file is ended there too
         if data > u32::MAX - 36 - buf.len() as u32 {
             s.stop.store(true, Ordering::Relaxed);
             have = 0;
@@ -163,19 +244,13 @@ fn copy(input: &mut impl Read, file: &mut File, rate: u32, s: &Shared, mut stop:
         let peak =
             buf[..whole].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs() as u32).max();
         s.peak.fetch_max(peak.unwrap_or(0), Ordering::Relaxed);
-        file.write_all(&buf[..whole])?;
+        out.write(&buf[..whole])?;
         buf.copy_within(whole..have, 0);
         have -= whole;
         data += whole as u32;
         s.bytes.store(data, Ordering::Relaxed);
         s.running.store(true, Ordering::Relaxed);
-        if saved.elapsed() > Duration::from_secs(5) {
-            update(file, rate, data)?;
-            saved = Instant::now();
-        }
     }
-    update(file, rate, data)?;
-    file.sync_all()
 }
 
 fn update(file: &mut File, rate: u32, data: u32) -> io::Result<()> {
@@ -184,7 +259,7 @@ fn update(file: &mut File, rate: u32, data: u32) -> io::Result<()> {
     file.seek(SeekFrom::End(0)).map(|_| ())
 }
 
-fn record(r: &Recording, file: &mut File, s: &Shared) -> Result<(), String> {
+fn record(r: &Recording, mut file: Output, s: &Shared) -> Result<(), String> {
     shell(&r.before)?;
     if s.stop.load(Ordering::Relaxed) {
         return Ok(());
@@ -200,13 +275,15 @@ fn record(r: &Recording, file: &mut File, s: &Shared) -> Result<(), String> {
         .map_err(|e| format!("arecord: {e}"))?;
     let mut out = child.stdout.take().ok_or("arecord: no output")?;
     let pid = child.id() as i32;
-    let copied = copy(&mut out, file, r.rate, s, || unsafe {
+    let copied = copy(&mut out, &mut file, s, || unsafe {
         libc::kill(pid, libc::SIGTERM);
     });
     if copied.is_err() {
         let _ = child.kill();
     }
     drop(out);
+    // also after an error: what is there stays playable
+    let copied = copied.and(file.finish());
     let end = child.wait_with_output().map_err(|e| e.to_string())?;
     copied.map_err(|e| format!("not saved: {e}"))?;
     if s.stop.load(Ordering::Relaxed) {
@@ -231,16 +308,17 @@ impl Recorder {
         if let Some(d) = path.parent() {
             fs::create_dir_all(d)?;
         }
-        let mut file = File::options().write(true).create_new(true).open(path)?;
-        file.write_all(&wav_header(r.rate, 0))?;
+        let file = File::options().write(true).create_new(true).open(path)?;
+        let file = Output::new(file, r.rate, r.format).inspect_err(|_| {
+            let _ = fs::remove_file(path);
+        })?;
         let shared = Arc::new(Shared::default());
         let (s, p, rate) = (shared.clone(), path.to_path_buf(), r.rate);
         let thread = std::thread::spawn(move || {
-            let mut result = record(&r, &mut file, &s);
+            let mut result = record(&r, file, &s);
             if let Err(e) = shell(&r.after) {
                 result = result.and(Err(e));
             }
-            drop(file);
             if s.bytes.load(Ordering::Relaxed) == 0 {
                 let _ = fs::remove_file(&p); // nothing in it
             }
@@ -292,22 +370,36 @@ impl Drop for Recorder {
     }
 }
 
-/// A WAV file playing on the default sound device; dropping it stops it.
+/// A sound file playing on the default sound device; dropping it stops it.
 pub struct Playing {
     child: Child,
     since: Instant,
+    decoder: Option<JoinHandle<()>>,
 }
 
 impl Playing {
     pub fn start(path: &Path) -> io::Result<Playing> {
-        let child = Command::new("aplay")
-            .arg("-q")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+        let mut aplay = Command::new("aplay");
+        aplay.arg("-q").stdout(Stdio::null()).stderr(Stdio::null());
+        if wav_info(path).is_some() {
+            let child = aplay.arg(path).stdin(Stdio::null()).spawn()?;
+            return Ok(Playing { child, since: Instant::now(), decoder: None });
+        }
+        let mut sound = opus::Reader::open(path)?;
+        let mut child = aplay
+            .args(["-t", "raw", "-f", "S16_LE", "-c", "1", "-r", &sound.rate.to_string()])
+            .stdin(Stdio::piped())
             .spawn()?;
-        Ok(Playing { child, since: Instant::now() })
+        let mut pipe = child.stdin.take().ok_or_else(|| io::Error::other("aplay: no input"))?;
+        let decoder = std::thread::spawn(move || {
+            while let Some(v) = sound.read() {
+                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                if pipe.write_all(&bytes).is_err() {
+                    break; // aplay was ended
+                }
+            }
+        });
+        Ok(Playing { child, since: Instant::now(), decoder: Some(decoder) })
     }
 
     pub fn seconds(&self) -> f32 {
@@ -323,6 +415,9 @@ impl Drop for Playing {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(d) = self.decoder.take() {
+            let _ = d.join();
+        }
     }
 }
 
@@ -359,14 +454,14 @@ mod tests {
         let path = std::env::temp_dir().join(format!("fbshell-sound-{}.wav", std::process::id()));
         let samples: Vec<u8> = (0..16000i32).flat_map(|i| ((i % 2000 - 1000) as i16).to_le_bytes()).collect();
         let s = Shared::default();
-        let mut f = File::create(&path).unwrap();
-        f.write_all(&wav_header(16000, 0)).unwrap();
-        copy(&mut Pieces(samples.clone()), &mut f, 16000, &s, || ()).unwrap();
+        let mut f = Output::new(File::create(&path).unwrap(), 16000, Format::Wav).unwrap();
+        copy(&mut Pieces(samples.clone()), &mut f, &s, || ()).unwrap();
+        f.finish().unwrap();
         let bytes = fs::read(&path).unwrap();
-        let info = wav_info(&path);
+        let info = info(&path);
         fs::remove_file(&path).unwrap();
         assert_eq!(&bytes[HEADER..], &samples[..]);
-        assert_eq!(info, Some(WavInfo { rate: 16000, channels: 1, seconds: 1.0 }));
+        assert_eq!(info, Some(Info { format: Format::Wav, rate: 16000, channels: 1, seconds: 1.0 }));
         assert_eq!(s.peak.load(Ordering::Relaxed), 1000);
     }
 
