@@ -1,4 +1,4 @@
-//! Settings: display and keypad light, sound volume and output, Wi-Fi (on/off, networks,
+//! Settings: display and keypad light, sound volume, output and equalizer, Wi-Fi (on/off, networks,
 //! password, power save), time zone, and about the phone. Back goes up a page.
 
 use fbshell_sdk::device::mixer::{self, Kind};
@@ -8,11 +8,13 @@ use std::fs;
 use std::time::Duration;
 
 const ROUTE: &str = "Playback Route";
+const EQUALIZER: &str = "Equalizer";
 
 enum Page {
     Menu,
     Display,
     Sound,
+    Equalizer,
     Wifi,
     Networks,
     Password(String),
@@ -129,7 +131,7 @@ fn display(f: &mut Frame) {
     }
 }
 
-fn sound(f: &mut Frame) {
+fn sound(f: &mut Frame, s: &mut State) {
     f.header("Sound");
     let t = f.theme();
     match mixer::volume(0) {
@@ -155,6 +157,36 @@ fn sound(f: &mut Frame) {
                 }
             }
         }
+    }
+    if let Some((items, now)) = equalizers() {
+        let name = items.get(now).map(String::as_str).unwrap_or("-");
+        if f.button(Rect::new(2, 16, 36, 3), &format!("Equalizer: {name}")) {
+            s.go(Page::Equalizer);
+            s.sel = now;
+        }
+    }
+}
+
+/// The sound card's equalizer settings and the current one
+fn equalizers() -> Option<(Vec<String>, usize)> {
+    let c = mixer::find(0, EQUALIZER)?;
+    match c.kind {
+        Kind::Enumerated { items } => Some((items, c.value as usize)),
+        _ => None,
+    }
+}
+
+/// Stays open after a choice, to compare them by ear
+fn equalizer(f: &mut Frame, s: &mut State) {
+    f.header("Equalizer");
+    let Some((names, now)) = equalizers() else { return };
+    let items: Vec<(String, String)> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.clone(), if i == now { "selected".into() } else { String::new() }))
+        .collect();
+    if let Some(i) = f.list(Rect::new(0, 1, 40, 22), &items, &mut s.sel, &mut s.top) {
+        let _ = mixer::set(0, EQUALIZER, &names[i]);
     }
 }
 
@@ -332,6 +364,7 @@ fn main() -> std::io::Result<()> {
         // Back: up one page (the menu itself closes the app)
         if !matches!(s.page, Page::Menu) && f.back() {
             let up = match &s.page {
+                Page::Equalizer => Page::Sound,
                 Page::Networks | Page::Password(_) => Page::Wifi,
                 Page::Zone(d) if d.contains('/') => Page::Zone(d.rsplit_once('/').unwrap().0.to_string()),
                 Page::Zone(d) if !d.is_empty() => Page::Zone(String::new()),
@@ -342,7 +375,8 @@ fn main() -> std::io::Result<()> {
         match &s.page {
             Page::Menu => menu(f, &mut s),
             Page::Display => display(f),
-            Page::Sound => sound(f),
+            Page::Sound => sound(f, &mut s),
+            Page::Equalizer => equalizer(f, &mut s),
             Page::Wifi => wifi_page(f, &mut s),
             Page::Networks => networks(f, &mut s),
             Page::Password(ssid) => {

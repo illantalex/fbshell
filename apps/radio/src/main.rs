@@ -42,13 +42,15 @@ fn main() -> std::io::Result<()> {
     let radio = Radio::open(DEVICE);
     let saved: Option<f64> = fs::read_to_string(config()).ok().and_then(|s| s.trim().parse().ok());
     let has_source = mixer::find(0, SOURCE).is_some();
+    // refused while something plays through the card: tried again every second
+    let mut on_air = false;
     if let Ok(r) = &radio {
         let _ = r.set_muted(false);
         let _ = r.set_volume(15);
         // the last station, else the start of the common (87.5-108 MHz) band
         let _ = r.tune(saved.unwrap_or(87.5));
         if has_source {
-            let _ = mixer::set(0, SOURCE, "FM");
+            on_air = mixer::set(0, SOURCE, "FM").is_ok();
         }
     }
     let mut volume: i64 = 15;
@@ -70,6 +72,9 @@ fn main() -> std::io::Result<()> {
                 return Flow::Continue;
             }
         };
+        if has_source && !on_air && f.event == fbshell_sdk::ui::Event::Tick {
+            on_air = mixer::set(0, SOURCE, "FM").is_ok();
+        }
         // a seek blocks: it was drawn as "Seeking" in the frame before, run it now
         if let Some(up) = seeking.take() {
             let _ = r.seek(up);
@@ -151,6 +156,8 @@ fn main() -> std::io::Result<()> {
             f.request_frame();
         } else if !has_source {
             f.label_centered(Rect::new(0, 22, 40, 1), "no FM audio path on this card", t.dim);
+        } else if !on_air {
+            f.label_centered(Rect::new(0, 22, 40, 1), "Another app is using the sound", t.bad);
         } else if let Some(r) = &recorder {
             f.label_centered(Rect::new(0, 22, 40, 1), &format!("Recording {}", time(r.seconds())), t.bad);
         } else {

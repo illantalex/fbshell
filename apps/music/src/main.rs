@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 const MPEG: &[&str] = &["mp3", "mp2", "mp1"];
 const MODULES: &[&str] = &["mod", "xm", "s3m", "it", "mptm", "med", "mtm", "669", "stm"];
 const ROUTE: &str = "Playback Route";
+const SOURCE: &str = "Audio Source";
 
 fn dirs() -> Vec<PathBuf> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
@@ -161,6 +162,11 @@ fn mmss(s: f32) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
+/// The sound card plays the FM radio (item 1 of its source control), and nothing else then
+fn radio_on() -> bool {
+    mixer::find(0, SOURCE).is_some_and(|c| c.value == 1)
+}
+
 fn main() -> std::io::Result<()> {
     let mut tracks = Vec::new();
     for d in dirs() {
@@ -189,6 +195,10 @@ fn main() -> std::io::Result<()> {
 
     let play = |i: usize, playing: &mut Option<(usize, Player)>, error: &mut String| {
         *playing = None;
+        if radio_on() {
+            *error = "The FM radio is playing: close it".into();
+            return;
+        }
         match Player::start(&tracks[i]) {
             Ok(p) => {
                 *playing = Some((i, p));
