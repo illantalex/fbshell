@@ -3,8 +3,11 @@
 //!
 //! How Bluetooth is switched on and off differs by phone: /etc/fbshell/bluetooth.conf (optional)
 //! has `name = value` lines: `start` and `stop`, commands (`start` also connects the headphones
-//! again), `volume_max`, the highest volume to offer, 1 to 127, and `device`, the ALSA device to
-//! play to instead of "bluealsa", the headphones connected last.
+//! again), `volume_max`, the highest volume to offer, 1 to 127, `device`, the ALSA device to
+//! play to instead of "bluealsa", the headphones connected last, and `manage`, a command for other
+//! headphones and speakers: `manage devices` lists the paired ones as "ADDRESS connected|paired
+//! NAME", `manage search` those in pairing mode as "ADDRESS NAME", and `manage pair ADDRESS PIN`,
+//! `connect ADDRESS` and `forget ADDRESS` do that; what goes wrong is their last line.
 
 use super::run;
 use std::fs;
@@ -13,8 +16,10 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 
 const CONF: &str = "/etc/fbshell/bluetooth.conf";
-/// What the last start or stop command said
+/// What the last command said
 const OUTPUT: &str = "/run/fbshell-bluetooth.txt";
+/// What the last search found
+const FOUND: &str = "/run/fbshell-bluetooth-found.txt";
 
 fn setting(conf: &str, name: &str) -> Option<String> {
     conf.lines()
@@ -120,18 +125,69 @@ pub fn prioritize(cmd: &mut Command) -> &mut Command {
 /// also when the app ends meanwhile. `message` tells how it goes.
 pub fn switch(on: bool) -> io::Result<Child> {
     let name = if on { "start" } else { "stop" };
-    let cmd = conf(name).ok_or_else(|| io::Error::other(format!("no \"{name}\" in {CONF}")))?;
     let out = fs::File::create(OUTPUT)?;
+    background(name, &[], out.try_clone()?, out)
+}
+
+fn background(name: &str, args: &[&str], out: fs::File, err: fs::File) -> io::Result<Child> {
+    let cmd = conf(name).ok_or_else(|| io::Error::other(format!("no \"{name}\" in {CONF}")))?;
     Command::new("sh")
-        .args(["-c", &cmd])
+        // the arguments as they are, whatever is in them
+        .args(["-c", &format!("{cmd} \"$@\""), "sh"])
+        .args(args)
         .process_group(0)
         .stdin(Stdio::null())
-        .stderr(out.try_clone()?)
+        .stderr(err)
         .stdout(out)
         .spawn()
 }
 
-/// The last line the start or stop command wrote
+/// Whether other headphones can be paired from here.
+pub fn can_pair() -> bool {
+    conf("manage").is_some()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device {
+    pub address: String,
+    pub name: String,
+    pub connected: bool,
+}
+
+/// Lines of "ADDRESS connected|paired NAME", or with `found` of "ADDRESS NAME"
+fn parse_devices(text: &str, found: bool) -> Vec<Device> {
+    text.lines()
+        .filter_map(|l| {
+            let (address, rest) = l.split_once(' ')?;
+            let (state, name) = if found { ("", rest) } else { rest.split_once(' ')? };
+            let name = if name.trim().is_empty() { address } else { name.trim() };
+            Some(Device { address: address.into(), name: name.into(), connected: state == "connected" })
+        })
+        .collect()
+}
+
+/// The paired headphones and speakers
+pub fn devices() -> Vec<Device> {
+    let Some(cmd) = conf("manage") else { return Vec::new() };
+    parse_devices(&run("sh", &["-c", &format!("{cmd} devices")]).unwrap_or_default(), false)
+}
+
+/// Look for headphones and speakers in pairing mode, in the background: then ask `found`.
+pub fn search() -> io::Result<Child> {
+    background("manage", &["search"], fs::File::create(FOUND)?, fs::File::create(OUTPUT)?)
+}
+
+pub fn found() -> Vec<Device> {
+    parse_devices(&fs::read_to_string(FOUND).unwrap_or_default(), true)
+}
+
+/// `args` for the `manage` command, in the background; `message` tells how it goes.
+pub fn manage(args: &[&str]) -> io::Result<Child> {
+    let out = fs::File::create(OUTPUT)?;
+    background("manage", args, out.try_clone()?, out)
+}
+
+/// The last line the last command wrote
 pub fn message() -> String {
     let text = fs::read_to_string(OUTPUT).unwrap_or_default();
     text.lines().last().unwrap_or_default().trim().to_string()
@@ -147,6 +203,16 @@ mod tests {
         assert_eq!(setting(c, "start").as_deref(), Some("bt start"));
         assert_eq!(setting(c, "stop"), None);
         assert_eq!(setting(c, "volume_max").as_deref(), Some("16"));
+    }
+
+    #[test]
+    fn device_lists() {
+        let d = parse_devices("00:11 connected My Phones 2\n00:22 paired \nnonsense\n", false);
+        assert_eq!(d.len(), 2);
+        assert_eq!((d[0].address.as_str(), d[0].name.as_str(), d[0].connected), ("00:11", "My Phones 2", true));
+        assert_eq!((d[1].name.as_str(), d[1].connected), ("00:22", false));
+        let d = parse_devices("00:11 connected speaker\n", true);
+        assert_eq!((d[0].name.as_str(), d[0].connected), ("connected speaker", false));
     }
 
     #[test]

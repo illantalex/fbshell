@@ -19,8 +19,25 @@ enum Page {
     Networks,
     Password(String),
     Bluetooth,
+    /// The paired headphones and speakers
+    Devices,
+    Device(bluetooth::Device),
+    /// Those that a search found
+    Found,
+    Pair(bluetooth::Device),
     Zone(String),
     About,
+}
+
+/// What a Bluetooth command in the background is doing
+#[derive(Clone, Copy, PartialEq)]
+enum Job {
+    On,
+    Off,
+    Search,
+    Pair,
+    Connect,
+    Forget,
 }
 
 struct State {
@@ -35,9 +52,10 @@ struct State {
     message: String,
     /// ask for an address once associated
     want_dhcp: bool,
-    /// Bluetooth is being switched on (true) or off
-    switching: Option<(bool, std::process::Child)>,
+    job: Option<(Job, std::process::Child)>,
     headphones: Option<String>,
+    devices: Vec<bluetooth::Device>,
+    pin: String,
 }
 
 fn read(path: &str) -> String {
@@ -76,6 +94,37 @@ impl State {
         self.message.clear();
     }
 
+    /// Start a Bluetooth command, one at a time
+    fn begin(&mut self, job: Job, child: std::io::Result<std::process::Child>) {
+        match child {
+            Ok(c) => {
+                self.job = Some((job, c));
+                self.message.clear();
+            }
+            Err(e) => self.message = e.to_string(),
+        }
+    }
+
+    /// The Bluetooth command that runs, after a look whether it has ended
+    fn job(&mut self) -> Option<Job> {
+        let (job, child) = self.job.as_mut()?;
+        let job = *job;
+        let Ok(Some(status)) = child.try_wait() else { return Some(job) };
+        self.job = None;
+        self.headphones = bluetooth::headphones();
+        self.devices = match job {
+            Job::Search => bluetooth::found(),
+            _ if matches!(self.page, Page::Found) => return None,
+            _ => bluetooth::devices(),
+        };
+        if !status.success() {
+            self.message = bluetooth::message();
+        } else if matches!((job, &self.page), (Job::Pair, Page::Pair(_)) | (Job::Forget, Page::Device(_))) {
+            self.go(if job == Job::Pair { Page::Bluetooth } else { Page::Devices });
+        }
+        None
+    }
+
     fn refresh_wifi(&mut self) {
         self.iface = wifi::interface();
         self.wifi = match &self.iface {
@@ -94,21 +143,17 @@ impl State {
     }
 }
 
-/// Where Bluetooth stands, after looking whether a start or stop has ended
+/// Where Bluetooth stands
 fn bluetooth_state(s: &mut State) -> String {
-    if let Some((on, child)) = &mut s.switching {
-        if matches!(child.try_wait(), Ok(None)) {
-            return if *on { "Connecting" } else { "Switching off" }.into();
-        }
-        s.switching = None;
-        s.headphones = bluetooth::headphones();
-    }
-    if s.headphones.is_some() {
-        "Headphones connected"
-    } else if bluetooth::is_on() {
-        "On, no headphones"
-    } else {
-        "Off"
+    match s.job() {
+        Some(Job::On | Job::Connect) => "Connecting",
+        Some(Job::Off) => "Switching off",
+        Some(Job::Search) => "Searching",
+        Some(Job::Pair) => "Pairing",
+        Some(Job::Forget) => "Forgetting",
+        None if s.headphones.is_some() => "Headphones connected",
+        None if bluetooth::is_on() => "On, no headphones",
+        None => "Off",
     }
     .into()
 }
@@ -266,7 +311,7 @@ fn bluetooth_page(f: &mut Frame, s: &mut State) {
     f.header("Bluetooth");
     let t = f.theme();
     let state = bluetooth_state(s);
-    let busy = s.switching.is_some();
+    let busy = s.job.is_some();
     let on = bluetooth::is_on();
     let mut switch = None;
     if f.toggle(Rect::new(2, 2, 36, 3), if on { "Bluetooth on" } else { "Bluetooth off" }, on) {
@@ -277,13 +322,7 @@ fn bluetooth_page(f: &mut Frame, s: &mut State) {
         switch = Some(true);
     }
     if let (Some(on), false) = (switch, busy) {
-        match bluetooth::switch(on) {
-            Ok(child) => {
-                s.switching = Some((on, child));
-                s.message.clear();
-            }
-            Err(e) => s.message = e.to_string(),
-        }
+        s.begin(if on { Job::On } else { Job::Off }, bluetooth::switch(on));
     }
     if let Some(pcm) = &s.headphones {
         if let Some(mut v) = bluetooth::volume(pcm) {
@@ -293,10 +332,132 @@ fn bluetooth_page(f: &mut Frame, s: &mut State) {
             }
         }
     }
-    f.label(2, 14, &fit(&bluetooth::message(), 36), t.dim);
+    if s.headphones.is_none() || busy {
+        // how the last command goes or went
+        f.label(2, 13, &fit(&bluetooth::message(), 36), t.dim);
+    }
+    if bluetooth::can_pair() && f.button(Rect::new(2, 15, 36, 3), "Devices") {
+        s.devices = bluetooth::devices();
+        s.go(Page::Devices);
+        return;
+    }
     if !s.message.is_empty() {
         f.label(2, 20, &fit(&s.message, 36), t.bad);
     }
+}
+
+/// The line at the bottom of the device pages: what is being done, or what went wrong
+fn job_line(f: &mut Frame, s: &State, y: u16) {
+    let t = f.theme();
+    let doing = match s.job {
+        Some((Job::Search, _)) => "Searching, about 10 seconds...",
+        Some((Job::Pair, _)) => "Pairing, up to a minute...",
+        Some((Job::Connect | Job::On, _)) => "Connecting...",
+        Some((Job::Off, _)) => "Switching off...",
+        Some((Job::Forget, _)) => "Forgetting...",
+        None => return f.label(2, y, &fit(&s.message, 36), t.bad),
+    };
+    f.label(2, y, doing, t.dim);
+}
+
+fn search(s: &mut State) {
+    s.go(Page::Found);
+    s.devices.clear();
+    if !bluetooth::is_on() {
+        s.message = "Switch Bluetooth on first".into();
+    } else if s.job.is_none() {
+        s.begin(Job::Search, bluetooth::search());
+    }
+}
+
+fn devices(f: &mut Frame, s: &mut State) {
+    f.header_with("Bluetooth devices", "Back: up");
+    let t = f.theme();
+    s.job();
+    if s.devices.is_empty() {
+        f.label(2, 3, "Nothing is paired yet", t.dim);
+    }
+    let rows: Vec<(String, String)> = s
+        .devices
+        .iter()
+        .map(|d| (d.name.clone(), if d.connected { "connected" } else { "paired" }.into()))
+        .collect();
+    if let Some(i) = f.list(Rect::new(0, 1, 40, 16), &rows, &mut s.sel, &mut s.top) {
+        let d = s.devices[i].clone();
+        s.go(Page::Device(d));
+        return;
+    }
+    job_line(f, s, 18);
+    if f.button(Rect::new(2, 20, 36, 3), "Pair new ones") {
+        search(s);
+    }
+}
+
+fn device(f: &mut Frame, s: &mut State, d: &bluetooth::Device) {
+    f.header_with(&d.name, "Back: up");
+    let t = f.theme();
+    let busy = s.job().is_some();
+    if !matches!(s.page, Page::Device(_)) {
+        return f.request_frame(); // forgotten
+    }
+    // the list is up to date after each command
+    let connected = s.devices.iter().any(|x| x.address == d.address && x.connected);
+    f.label(2, 3, if connected { "Connected" } else { "Paired, not connected" }, t.fg);
+    f.label(2, 4, &d.address, t.dim);
+    if f.button(Rect::new(2, 7, 36, 3), "Connect") && !busy && !connected {
+        if bluetooth::is_on() {
+            s.begin(Job::Connect, bluetooth::manage(&["connect", &d.address]));
+        } else {
+            s.message = "Switch Bluetooth on first".into();
+        }
+    }
+    if f.button(Rect::new(2, 12, 36, 3), "Forget") && !busy {
+        s.begin(Job::Forget, bluetooth::manage(&["forget", &d.address]));
+    }
+    job_line(f, s, 18);
+}
+
+fn found(f: &mut Frame, s: &mut State) {
+    f.header_with("Pair new ones", "Back: up");
+    let t = f.theme();
+    let busy = s.job().is_some();
+    if s.devices.is_empty() {
+        for (i, l) in ["Put the headphones or the speaker in", "pairing mode, see their manual; often", "a long press of the power button.", "Music breaks up during the search."].iter().enumerate() {
+            f.label(1, 3 + i as u16, l, t.fg);
+        }
+        if !busy && s.message.is_empty() {
+            f.label(1, 8, "Nothing found", t.dim);
+        }
+    }
+    let rows: Vec<(String, String)> = s.devices.iter().map(|d| (d.name.clone(), d.address.clone())).collect();
+    if !rows.is_empty() {
+        if let Some(i) = f.list(Rect::new(0, 1, 40, 16), &rows, &mut s.sel, &mut s.top) {
+            let d = s.devices[i].clone();
+            s.pin = "0000".into();
+            s.go(Page::Pair(d));
+            return;
+        }
+    }
+    job_line(f, s, 18);
+    if f.button(Rect::new(2, 20, 36, 3), "Search again") && !busy {
+        search(s);
+    }
+}
+
+fn pair(f: &mut Frame, s: &mut State, d: &bluetooth::Device) {
+    f.header_with("Pair", "Back: up");
+    let t = f.theme();
+    let busy = s.job().is_some();
+    if !matches!(s.page, Page::Pair(_)) {
+        return f.request_frame(); // done
+    }
+    f.label(2, 3, &fit(&d.name, 36), t.fg);
+    f.label(2, 5, "PIN: 0000 for most, some have 1234", t.dim);
+    let entered = f.input(Rect::new(2, 6, 36, 3), &mut s.pin, false);
+    if (f.button(Rect::new(2, 11, 36, 3), "Pair") || entered) && !busy {
+        s.begin(Job::Pair, bluetooth::manage(&["pair", &d.address, s.pin.trim()]));
+    }
+    job_line(f, s, 18);
 }
 
 fn networks(f: &mut Frame, s: &mut State) {
@@ -371,6 +532,7 @@ fn zone(f: &mut Frame, s: &mut State, dir: &str) {
         .iter()
         .map(|(n, is_dir)| (n.replace('_', " "), if *is_dir { "region".into() } else { String::new() }))
         .collect();
+    f.jump(&items, &mut s.sel);
     if let Some(i) = f.list(Rect::new(0, 2, 40, 21), &items, &mut s.sel, &mut s.top) {
         let (name, is_dir) = &entries[i];
         let path = if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
@@ -416,8 +578,10 @@ fn main() -> std::io::Result<()> {
         show_password: false,
         message: String::new(),
         want_dhcp: false,
-        switching: None,
+        job: None,
         headphones: bluetooth::headphones(),
+        devices: Vec::new(),
+        pin: String::new(),
     };
     s.refresh_wifi();
     App::new()?.tick(Duration::from_secs(2)).run(|f: &mut Frame| {
@@ -435,10 +599,19 @@ fn main() -> std::io::Result<()> {
             let up = match &s.page {
                 Page::Equalizer => Page::Sound,
                 Page::Networks | Page::Password(_) => Page::Wifi,
+                Page::Devices => Page::Bluetooth,
+                Page::Device(_) | Page::Found => Page::Devices,
+                Page::Pair(_) => Page::Found,
                 Page::Zone(d) if d.contains('/') => Page::Zone(d.rsplit_once('/').unwrap().0.to_string()),
                 Page::Zone(d) if !d.is_empty() => Page::Zone(String::new()),
                 _ => Page::Menu,
             };
+            // the list of the page left can be the one a search found, or the paired ones
+            match &up {
+                Page::Devices => s.devices = bluetooth::devices(),
+                Page::Found => s.devices = bluetooth::found(),
+                _ => {}
+            }
             s.go(up);
         }
         match &s.page {
@@ -448,6 +621,16 @@ fn main() -> std::io::Result<()> {
             Page::Equalizer => equalizer(f, &mut s),
             Page::Wifi => wifi_page(f, &mut s),
             Page::Bluetooth => bluetooth_page(f, &mut s),
+            Page::Devices => devices(f, &mut s),
+            Page::Device(d) => {
+                let d = d.clone();
+                device(f, &mut s, &d)
+            }
+            Page::Found => found(f, &mut s),
+            Page::Pair(d) => {
+                let d = d.clone();
+                pair(f, &mut s, &d)
+            }
             Page::Networks => networks(f, &mut s),
             Page::Password(ssid) => {
                 let ssid = ssid.clone();

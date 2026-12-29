@@ -1,4 +1,4 @@
-//! The status bar: clock, connectivity (Wi-Fi, USB / LTE modem) and battery, read from the
+//! The status bar: clock, connectivity (Wi-Fi, Bluetooth, USB / LTE modem) and battery, read from the
 //! usual Linux interfaces, with the Sony Ericsson P1i's own sources as fallbacks.
 
 use crate::canvas::Canvas;
@@ -6,7 +6,8 @@ use embedded_graphics::mono_font::iso_8859_1::FONT_6X12;
 use std::fs;
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 pub const BAR_H: usize = 14;
 
@@ -15,6 +16,10 @@ const FG: u32 = 0xe8e8e8;
 const DIM: u32 = 0x6c7380;
 const GOOD: u32 = 0x58c46a;
 const LOW: u32 = 0xe05050;
+const BLUE: u32 = 0x5a96e0;
+
+/// The Bluetooth rune, 5 pixels wide, the left one in bit 4
+const RUNE: [u8; 9] = [0b00100, 0b00110, 0b10101, 0b01110, 0b00100, 0b01110, 0b10101, 0b00110, 0b00100];
 
 #[derive(Clone, PartialEq, Default)]
 pub struct Battery {
@@ -40,11 +45,21 @@ pub enum Usb {
     Modem(bool),
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Bluetooth {
+    /// Switched on, nothing connected
+    On,
+    Connected,
+    /// Sound is being sent
+    Active,
+}
+
 #[derive(Clone, PartialEq, Default)]
 pub struct Status {
     pub clock: String,
     pub battery: Option<Battery>,
     pub wifi: Option<Wifi>,
+    pub bluetooth: Option<Bluetooth>,
     pub usb: Usb,
 }
 
@@ -159,6 +174,47 @@ fn wifi() -> Option<Wifi> {
     None
 }
 
+/// The bytes the adapter `dev` has sent, from the kernel's counters (hci_sock.h, for which libc
+/// has no names): the `byte_tx` that ends the struct hci_dev_info
+fn sent(dev: u16) -> Option<u32> {
+    const BTPROTO_HCI: libc::c_int = 1;
+    const HCIGETDEVINFO: u32 = 0x8004_48d3;
+    let mut info = [0u32; 23];
+    unsafe {
+        let s = libc::socket(libc::AF_BLUETOOTH, libc::SOCK_RAW | libc::SOCK_CLOEXEC, BTPROTO_HCI);
+        if s < 0 {
+            return None;
+        }
+        info.as_mut_ptr().cast::<u16>().write(dev);
+        let r = libc::ioctl(s, HCIGETDEVINFO as _, info.as_mut_ptr());
+        libc::close(s);
+        (r == 0).then_some(info[22])
+    }
+}
+
+/// More than this many bytes a second are sound; commands and the like are a few hundred
+const SOUND: f32 = 4000.0;
+
+fn bluetooth() -> Option<Bluetooth> {
+    static LAST: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+    let names: Vec<String> =
+        fs::read_dir("/sys/class/bluetooth").ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    // "hci0", and "hci0:1" for a connection
+    let dev = names.iter().find_map(|n| n.strip_prefix("hci")?.parse().ok())?;
+    let mut last = LAST.lock().unwrap();
+    if !names.iter().any(|n| n.contains(':')) {
+        *last = None;
+        return Some(Bluetooth::On);
+    }
+    let now = sent(dev).map(|b| (Instant::now(), b));
+    let sound = match (*last, now) {
+        (Some((t0, b0)), Some((t, b))) => b.wrapping_sub(b0) as f32 > SOUND * (t - t0).as_secs_f32(),
+        _ => false,
+    };
+    *last = now;
+    Some(if sound { Bluetooth::Active } else { Bluetooth::Connected })
+}
+
 const MODEM_DRIVERS: &[&str] = &["rndis_host", "cdc_ether", "cdc_ncm", "cdc_mbim", "qmi_wwan"];
 
 fn usb() -> Usb {
@@ -183,7 +239,7 @@ fn usb() -> Usb {
 
 impl Status {
     pub fn read() -> Status {
-        Status { clock: clock(), battery: battery(), wifi: wifi(), usb: usb() }
+        Status { clock: clock(), battery: battery(), wifi: wifi(), bluetooth: bluetooth(), usb: usb() }
     }
 
     pub fn draw(&self, c: &mut Canvas) {
@@ -192,7 +248,7 @@ impl Status {
         c.fill(0, 0, w, BAR_H as i32, BG);
         let left = c.text(3, 1, &self.clock, font, FG, None) + 8;
 
-        // from the right edge: battery, USB / modem, Wi-Fi
+        // from the right edge: battery, USB / modem, Bluetooth, Wi-Fi
         let mut x = w - 3;
         if let Some(b) = &self.battery {
             x -= 17;
@@ -220,6 +276,21 @@ impl Status {
             x -= 18;
             c.text(x, 1, label, font, if up { FG } else { DIM }, None);
             x -= 8;
+        }
+        if let Some(bt) = self.bluetooth {
+            // grey: on; blue: connected; with a dot on each side: playing
+            let color = if bt == Bluetooth::On { DIM } else { BLUE };
+            x -= 11;
+            for (row, bits) in RUNE.iter().enumerate() {
+                for col in (0..5).filter(|col| bits & (16 >> col) != 0) {
+                    c.fill(x + 3 + col, 2 + row as i32, 1, 1, color);
+                }
+            }
+            if bt == Bluetooth::Active {
+                c.fill(x, 6, 2, 2, color);
+                c.fill(x + 9, 6, 2, 2, color);
+            }
+            x -= 6;
         }
         if let Some(wifi) = &self.wifi {
             // four bars, 2 px wide, 3 to 9 px high

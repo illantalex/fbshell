@@ -268,6 +268,9 @@ struct WidgetState {
     drag: Option<(u16, usize)>,
     /// a frame asked for another one right after it is shown
     again: bool,
+    /// letters typed to jump in a list, and when the last one was
+    typed: String,
+    typed_at: Option<Instant>,
 }
 
 pub struct App {
@@ -508,9 +511,13 @@ impl Frame<'_> {
 
     /// The title row at the top.
     pub fn header(&mut self, title: &str) {
+        self.header_with(title, "Back: close");
+    }
+
+    /// The title row with another hint on its right.
+    pub fn header_with(&mut self, title: &str, hint: &str) {
         self.fill(Rect::new(0, 0, self.w, 1), THEME.header);
-        self.label(1, 0, title, THEME.fg);
-        let hint = "Back: close";
+        self.label(1, 0, &fit(title, (self.w as usize).saturating_sub(hint.len() + 3)), THEME.fg);
         self.label(self.w - hint.len() as u16 - 1, 0, hint, THEME.dim);
     }
 
@@ -623,6 +630,23 @@ impl Frame<'_> {
         self.fill(r, if focused { 0x3a4558 } else { THEME.panel });
         self.fill(Rect::new(r.x, r.y, filled, r.h), if focused { THEME.pressed } else { THEME.accent });
         *value != old
+    }
+
+    /// Typed letters select the next item of the list whose title starts with them: several typed
+    /// quickly count together, the same one again goes on to the next item. Call it right before
+    /// `list`, which gets the focus, so that Enter opens the item.
+    pub fn jump(&mut self, items: &[(String, String)], sel: &mut usize) {
+        let Event::Key(Key::Char(c)) = self.event else { return };
+        self.event = Event::None;
+        let now = Instant::now();
+        let s = &mut self.state;
+        if s.typed_at.replace(now).map_or(true, |t| now - t > JUMP_PAUSE) {
+            s.typed.clear();
+        }
+        s.focus = self.next;
+        if let Some(i) = jump_to(items, &mut s.typed, c, *sel) {
+            *sel = i;
+        }
     }
 
     /// A list of two-row items (title, subtitle) with a selection; Up/Down move it while the
@@ -757,10 +781,55 @@ impl Frame<'_> {
     }
 }
 
+/// Letters typed within this time of each other are the start of one name
+const JUMP_PAUSE: Duration = Duration::from_millis(1500);
+
+/// The item to go to from `sel` after `c` was typed behind `typed`, which is brought up to date.
+fn jump_to(items: &[(String, String)], typed: &mut String, c: char, sel: usize) -> Option<usize> {
+    let find = |start: &str, from: usize| {
+        (0..items.len()).map(|i| (from + i) % items.len()).find(|&i| items[i].0.to_lowercase().starts_with(start))
+    };
+    let letter: String = c.to_lowercase().collect();
+    if !typed.is_empty() {
+        typed.push_str(&letter);
+        if let Some(i) = find(typed, sel) {
+            return Some(i);
+        }
+    }
+    *typed = letter;
+    find(typed, sel + 1)
+}
+
 /// `text` shortened to `width` characters, the last one '~' when cut.
 pub fn fit(text: &str, width: usize) -> String {
     if text.chars().count() <= width {
         return text.to_string();
     }
     text.chars().take(width.saturating_sub(1)).chain(std::iter::once('~')).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::jump_to;
+
+    #[test]
+    fn jumps() {
+        let items: Vec<(String, String)> =
+            ["!Others", "AAOCG", "ACME", "AiR", "BBB", "Black X"].map(|n| (n.to_string(), String::new())).into();
+        let mut typed = String::new();
+        // one after the other
+        assert_eq!(jump_to(&items, &mut typed, 'b', 0), Some(4));
+        assert_eq!(jump_to(&items, &mut typed, 'l', 4), Some(5));
+        // no "bla...i": a new word, from here on around
+        assert_eq!(jump_to(&items, &mut typed, 'a', 5), Some(5));
+        assert_eq!(jump_to(&items, &mut typed, 'a', 5), Some(1));
+        assert_eq!(typed, "a");
+        // the same letter again goes on, unless a name starts with it twice
+        assert_eq!(jump_to(&items, &mut typed, 'a', 2), Some(1));
+        typed.clear();
+        assert_eq!(jump_to(&items, &mut typed, 'a', 1), Some(2));
+        assert_eq!(jump_to(&items, &mut typed, 'i', 2), Some(3));
+        assert_eq!(jump_to(&items, &mut typed, 'x', 3), None);
+        assert_eq!(jump_to(&[], &mut typed, 'x', 0), None);
+    }
 }
