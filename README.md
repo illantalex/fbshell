@@ -31,7 +31,7 @@ Built with the SDK below, in `apps/`:
 
 | App | What it does |
 |---|---|
-| `fbshell-music` | Plays the MP3s in `~/Music` and the card's `Music` folder (mpg123, with pause and position), by folders, with letters to jump to a name; plays on in the background and moves to the next track; volume and output: speaker, headphones, or connected Bluetooth headphones through BlueALSA |
+| `fbshell-music` | Plays the MP3s in `~/Music` and the card's `Music` folder (mpg123, with pause and position), by folders, with letters to jump to a name, and shuffle for a folder and all below it; plays on in the background and moves to the next track; volume and output: speaker, headphones, or connected Bluetooth headphones through BlueALSA |
 | `fbshell-tracker` | The same for tracker modules (MOD, XM, S3M, IT), through xmp |
 | `fbshell-radio` | FM tuner (`/dev/radio0`, V4L2): seek, fine tuning, signal, stereo, volume; remembers the station; records what is playing, in 48 kHz stereo (43 MB an hour as Opus), next to the sound recorder's files. Switches the card's `Audio Source` control to FM where there is one (the P1i after a handover with Symbian's FM radio playing) |
 | `fbshell-recorder` | Records the microphone (`arecord`) into Opus files, or WAV files if chosen or without `libopus0`, in the card's `Recordings` folder or `~/Recordings`: time, level, the room left; plays (`aplay`), renames and deletes them; offers the sample rates the sound card has (of 8, 16 and 48 kHz). An hour takes 7, 15 or 29 MB as Opus, 58, 115 or 346 MB as WAV. `/etc/fbshell/recorder.conf` can name commands that switch the microphone on and off (`examples/recorder-p1i.conf`) |

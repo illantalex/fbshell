@@ -2,7 +2,8 @@
 //! with pause, next and previous, volume and output (the sound card's, or connected Bluetooth
 //! headphones, chosen by themselves when they connect while nothing plays). Plays on in the
 //! background (fbshell's Home); the next track starts when one ends, a folder's last one is
-//! followed by the next folder. Letters jump to a name, Back goes up a folder.
+//! followed by the next folder. Letters jump to a name, Back goes up a folder. Shuffle plays the
+//! folder that is shown, with all below it, in random order.
 //!
 //! The app brings the program that plays: its file extensions and a [`Playback`].
 
@@ -10,7 +11,7 @@ use crate::device::bluetooth;
 use crate::device::mixer::{self, Kind};
 use crate::ui::{fit, App, Flow, Frame, Rect};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -110,6 +111,11 @@ impl Entry {
     }
 }
 
+/// Whether a track is in a folder or below it; "" is the Music folder
+fn is_in(t: &Track, folder: &str) -> bool {
+    folder.is_empty() || t.folder.strip_prefix(folder).is_some_and(|r| r.is_empty() || r.starts_with('/'))
+}
+
 /// What to show of a folder: its entries, and the rows for them
 fn listing(tracks: &[Track], folder: &str) -> (Vec<Entry>, Vec<(String, String)>) {
     let (mut entries, mut rows) = (Vec::new(), Vec::new());
@@ -124,8 +130,7 @@ fn listing(tracks: &[Track], folder: &str) -> (Vec<Entry>, Vec<(String, String)>
             let name = below.split('/').next().unwrap_or(below);
             let path = format!("{prefix}{name}");
             // sorted: all that is in it follows
-            let inside = |t: &Track| t.folder.strip_prefix(&path).is_some_and(|r| r.is_empty() || r.starts_with('/'));
-            let n = tracks[i..].iter().take_while(|t| inside(t)).count();
+            let n = tracks[i..].iter().take_while(|t| is_in(t, &path)).count();
             rows.push((name.to_string(), format!("Folder, {n} track{}", if n == 1 { "" } else { "s" })));
             entries.push(Entry::Folder(path, i));
             i += n;
@@ -134,6 +139,60 @@ fn listing(tracks: &[Track], folder: &str) -> (Vec<Entry>, Vec<(String, String)>
         i += 1;
     }
     (entries, rows)
+}
+
+/// Tracks in random order, each once before any comes again
+struct Shuffle {
+    order: Vec<usize>,
+    at: usize,
+    random: u64,
+}
+
+impl Shuffle {
+    fn new() -> Shuffle {
+        let mut seed = [0u8; 8];
+        let _ = fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut seed));
+        Shuffle { order: Vec::new(), at: 0, random: u64::from_ne_bytes(seed) | 1 }
+    }
+
+    fn mix(&mut self) {
+        for i in (1..self.order.len()).rev() {
+            // xorshift64
+            self.random ^= self.random << 13;
+            self.random ^= self.random >> 7;
+            self.random ^= self.random << 17;
+            self.order.swap(i, (self.random % (i as u64 + 1)) as usize);
+        }
+        self.at = 0;
+    }
+
+    /// Mix a folder and all below it; `first`, if any, comes first, also from elsewhere.
+    fn start(&mut self, tracks: &[Track], folder: &str, first: Option<usize>) -> usize {
+        self.order = (0..tracks.len()).filter(|&i| Some(i) != first && is_in(&tracks[i], folder)).collect();
+        self.mix();
+        if let Some(i) = first {
+            self.order.insert(0, i);
+        }
+        self.order.first().copied().unwrap_or(0)
+    }
+
+    /// The next track or the one before; after the last they are mixed again.
+    fn step(&mut self, forward: bool) -> usize {
+        if !forward {
+            self.at = self.at.saturating_sub(1);
+        } else if self.at + 1 < self.order.len() {
+            self.at += 1;
+        } else {
+            let last = self.order.last().copied();
+            self.mix();
+            // not the same one twice in a row
+            let n = self.order.len();
+            if n > 1 && self.order.first().copied() == last {
+                self.order.swap(0, n - 1);
+            }
+        }
+        self.order.get(self.at).copied().unwrap_or(0)
+    }
 }
 
 fn mmss(s: f32) -> String {
@@ -167,6 +226,7 @@ pub fn run<P: Playback>(
     // tracks in a row that ended at once
     let mut failed = 0;
     let mut error = String::new();
+    let mut shuffle: Option<Shuffle> = None;
 
     let lock = fs::File::create(LOCK).ok();
     let flock = |how| lock.as_ref().map_or(true, |l| unsafe { libc::flock(l.as_raw_fd(), how) == 0 });
@@ -246,7 +306,10 @@ pub fn run<P: Playback>(
                 failed = 0;
                 error = "Cannot play: is the sound in use?".into();
             } else if let Some((i, _)) = &playing {
-                let next = (*i + 1) % tracks.len();
+                let next = match &mut shuffle {
+                    Some(s) => s.step(true),
+                    None => (*i + 1) % tracks.len(),
+                };
                 play(next, bt.as_deref(), 0.0, &mut playing, &mut error);
                 started = Instant::now();
             }
@@ -255,7 +318,12 @@ pub fn run<P: Playback>(
         f.jump(&items, &mut sel);
         if let Some(i) = f.list(Rect::new(0, 1, 40, 12), &items, &mut sel, &mut top) {
             match &entries[i] {
-                Entry::Track(i) => play(*i, bt.as_deref(), 0.0, &mut playing, &mut error),
+                Entry::Track(i) => {
+                    if let Some(s) = &mut shuffle {
+                        s.start(&tracks, &folder, Some(*i));
+                    }
+                    play(*i, bt.as_deref(), 0.0, &mut playing, &mut error);
+                }
                 Entry::Folder(path, _) => {
                     folder = path.clone();
                     (entries, items) = listing(&tracks, &folder);
@@ -263,9 +331,6 @@ pub fn run<P: Playback>(
                 }
             }
         }
-        // of a folder that is selected: its first one
-        let selected = entries.get(sel).map_or(0, Entry::first);
-
         // now playing
         match &playing {
             Some((i, p)) => {
@@ -286,25 +351,55 @@ pub fn run<P: Playback>(
             None => f.label(1, 13, if error.is_empty() { "Stopped" } else { &error }, if error.is_empty() { t.dim } else { t.bad }),
         }
 
-        let b = Rect::new(1, 16, 38, 3).columns(4, 1);
+        let mut x = 1;
+        let b = [5, 8, 5, 7, 9].map(|w| {
+            x += w + 1;
+            Rect::new(x - w - 1, 16, w, 3)
+        });
         let current = playing.as_ref().map(|(i, _)| *i);
-        if f.button(b[0], "|<") {
-            let i = current.map_or(selected, |i| (i + tracks.len() - 1) % tracks.len());
-            play(i, bt.as_deref(), 0.0, &mut playing, &mut error);
-        }
+        let step = if f.button(b[0], "|<") { Some(false) } else { None };
         let paused = playing.as_ref().map_or(true, |(_, p)| p.paused());
-        if f.button(b[1], if paused { "Play" } else { "Pause" }) {
-            match &mut playing {
-                Some((_, p)) => p.toggle_pause(),
-                None => play(selected, bt.as_deref(), 0.0, &mut playing, &mut error),
+        let toggle = f.button(b[1], if paused { "Play" } else { "Pause" });
+        let step = if f.button(b[2], ">|") { Some(true) } else { step };
+        match (current, step) {
+            (Some(i), Some(forward)) => {
+                let n = tracks.len();
+                let next = match &mut shuffle {
+                    Some(s) => s.step(forward),
+                    None => (i + if forward { 1 } else { n - 1 }) % n,
+                };
+                play(next, bt.as_deref(), 0.0, &mut playing, &mut error);
             }
-        }
-        if f.button(b[2], ">|") {
-            let i = current.map_or(selected, |i| (i + 1) % tracks.len());
-            play(i, bt.as_deref(), 0.0, &mut playing, &mut error);
+            (None, _) if toggle || step.is_some() => {
+                // what is selected; of a folder its first track, or a random one
+                let i = match (entries.get(sel), &mut shuffle) {
+                    (Some(Entry::Folder(path, _)), Some(s)) => s.start(&tracks, path, None),
+                    (Some(Entry::Track(i)), Some(s)) => s.start(&tracks, &folder, Some(*i)),
+                    (e, None) => e.map_or(0, Entry::first),
+                    (None, _) => 0,
+                };
+                play(i, bt.as_deref(), 0.0, &mut playing, &mut error);
+            }
+            _ => {
+                if let (true, Some((_, p))) = (toggle, &mut playing) {
+                    p.toggle_pause();
+                }
+            }
         }
         if f.button(b[3], "Stop") {
             playing = None;
+        }
+        if f.toggle(b[4], "Shuffle", shuffle.is_some()) {
+            shuffle = match shuffle {
+                Some(_) => None,
+                None => {
+                    let mut s = Shuffle::new();
+                    if let Some(i) = current {
+                        s.start(&tracks, &folder, Some(i));
+                    }
+                    Some(s)
+                }
+            };
         }
 
         if let Some(pcm) = &bt {
@@ -388,12 +483,38 @@ mod tests {
         );
     }
 
+    fn track(p: &str) -> Track {
+        let (folder, file) = p.rsplit_once('/').unwrap_or(("", p));
+        Track { path: p.into(), folder: folder.into(), name: file.split('.').next().unwrap().into() }
+    }
+
+    #[test]
+    fn shuffles() {
+        let t: Vec<Track> = (0..40).map(|i| track(&format!("a/{i}.xm"))).chain([track("ab/x.xm"), track("b.xm")]).collect();
+        let mut s = Shuffle::new();
+        // each once, the one chosen first, none from another folder
+        let mut heard = vec![s.start(&t, "a", Some(7))];
+        assert_eq!(heard[0], 7);
+        heard.extend((1..40).map(|_| s.step(true)));
+        assert_eq!((s.step(false), s.step(true)), (heard[38], heard[39]));
+        assert!(heard.windows(2).any(|w| w[1] != w[0] + 1));
+        let last = heard[39];
+        heard.sort();
+        assert_eq!(heard, (0..40).collect::<Vec<_>>());
+        // mixed again after the last
+        assert_ne!(s.step(true), last);
+        // one from elsewhere stays first; the whole Music folder; a folder with one track
+        assert_eq!(s.start(&t, "a", Some(41)), 41);
+        assert!(s.step(true) < 40);
+        assert_eq!(s.step(false), 41);
+        assert_eq!(s.step(false), 41);
+        s.start(&t, "", None);
+        assert_eq!(s.order.len(), 42);
+        assert_eq!((s.start(&t, "ab", None), s.step(true)), (40, 40));
+    }
+
     #[test]
     fn folders() {
-        let track = |p: &str| {
-            let (folder, file) = p.rsplit_once('/').unwrap_or(("", p));
-            Track { path: p.into(), folder: folder.into(), name: file.split('.').next().unwrap().into() }
-        };
         let mut t: Vec<Track> =
             ["b.mod", "ab/x.xm", "A.mod", "a/z/2.xm", "a/z/1.xm", "a/c.it", "a b/x.xm"].into_iter().map(track).collect();
         t.sort_by_cached_key(order);
