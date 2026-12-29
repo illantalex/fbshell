@@ -1,7 +1,7 @@
 //! Music player: MP3 through mpg123's remote mode (pause, position). See the SDK's player.
 
 use fbshell_sdk::device::bluetooth;
-use fbshell_sdk::player::{self, Playback};
+use fbshell_sdk::player::{self, Output, Playback};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -24,10 +24,10 @@ struct Mpg123 {
     paused: bool,
 }
 
-fn start(path: &Path, headphones: Option<&str>, from: f32) -> std::io::Result<Mpg123> {
+fn start(path: &Path, output: Output, from: f32) -> std::io::Result<Mpg123> {
     let rate = mpeg_rate(path);
     let mut cmd = Command::new("mpg123");
-    if headphones.is_some() {
+    if output == Output::Headphones {
         bluetooth::prioritize(&mut cmd);
         cmd.args(["-o", "alsa", "-a", &bluetooth::device()]);
     }

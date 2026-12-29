@@ -2,7 +2,7 @@
 //! xmp has no remote control: a pause is SIGSTOP, and a change of the output starts over.
 
 use fbshell_sdk::device::bluetooth;
-use fbshell_sdk::player::{self, Playback};
+use fbshell_sdk::player::{self, Output, Playback};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, OnceLock};
@@ -26,9 +26,9 @@ fn length(text: &str) -> Option<f32> {
     Some(min.parse::<f32>().ok()? * 60.0 + sec.parse::<f32>().ok()?)
 }
 
-fn start(path: &Path, headphones: Option<&str>, _from: f32) -> std::io::Result<Xmp> {
+fn start(path: &Path, output: Output, _from: f32) -> std::io::Result<Xmp> {
     let mut cmd = Command::new("xmp");
-    if headphones.is_some() {
+    if output == Output::Headphones {
         bluetooth::prioritize(&mut cmd);
         cmd.args(["-d", "alsa", "-f", "48000", &format!("-Dcard={}", bluetooth::device())]);
     }

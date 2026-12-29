@@ -7,7 +7,7 @@
 //!
 //! The app brings the program that plays: its file extensions and a [`Playback`].
 
-use crate::device::bluetooth;
+use crate::device::bluetooth::{self, FromCard};
 use crate::device::mixer::{self, Kind};
 use crate::ui::{fit, App, Flow, Frame, Rect};
 use std::fs;
@@ -23,6 +23,18 @@ const SOURCE: &str = "Audio Source";
 const LOCK: &str = "/run/fbshell-player.lock";
 /// Folders within folders to look into; the limit is for links that lead in a circle
 const DEPTH: u32 = 8;
+
+/// Where a track is to play
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Output {
+    /// the sound card
+    Card,
+    /// the sound card, whose sound goes on to Bluetooth headphones: without priority, as a player
+    /// that fills the card's long buffer would hold up what the kernel sends to them
+    CardToHeadphones,
+    /// the ALSA device [`bluetooth::device`]: use [`bluetooth::prioritize`]
+    Headphones,
+}
 
 /// A track that plays; stops when dropped.
 pub trait Playback {
@@ -205,12 +217,11 @@ fn radio_on() -> bool {
     mixer::find(0, SOURCE).is_some_and(|c| c.value == 1)
 }
 
-/// Run the app. `start` plays a file from a second on (as far as the program can), on the sound
-/// card or on Bluetooth headphones, a name for [`bluetooth`]'s functions.
+/// Run the app. `start` plays a file from a second on (as far as the program can).
 pub fn run<P: Playback>(
     title: &str,
     extensions: &[&str],
-    start: impl Fn(&Path, Option<&str>, f32) -> io::Result<P>,
+    start: impl Fn(&Path, Output, f32) -> io::Result<P>,
 ) -> io::Result<()> {
     let tracks = tracks(extensions);
     let mut folder = String::new();
@@ -221,6 +232,8 @@ pub fn run<P: Playback>(
     let mut route = mixer::find(0, ROUTE);
 
     let (mut sel, mut top) = (0usize, 0usize);
+    // before `playing`, so that it ends after it and nothing is heard from the card
+    let mut from_card: Option<FromCard> = None;
     let mut playing: Option<(usize, P)> = None;
     let mut started = Instant::now();
     // tracks in a row that ended at once
@@ -238,9 +251,15 @@ pub fn run<P: Playback>(
     let bt_max = bluetooth::volume_max();
     let mut looked = Instant::now();
 
-    let play = |i: usize, bt: Option<&str>, from: f32, playing: &mut Option<(usize, P)>, error: &mut String| {
+    let play = |i: usize,
+                bt: Option<&str>,
+                from: f32,
+                playing: &mut Option<(usize, P)>,
+                from_card: &mut Option<FromCard>,
+                error: &mut String| {
         *playing = None;
-        if bt.is_none() && radio_on() {
+        let radio = radio_on();
+        if bt.is_none() && radio {
             *error = "The FM radio is playing: close it".into();
             return;
         }
@@ -248,7 +267,20 @@ pub fn run<P: Playback>(
             *error = "Another player is on: stop it first".into();
             return;
         }
-        let p = bt.map_or(Ok(()), bluetooth::limit_volume).and_then(|()| start(&tracks[i].path, bt, from));
+        if bt.is_none() || radio || from_card.as_mut().is_some_and(|c| !c.runs()) {
+            *from_card = None;
+        }
+        let p = bt.map_or(Ok(()), bluetooth::limit_volume).and_then(|()| {
+            if bt.is_some() && !radio && from_card.is_none() {
+                *from_card = FromCard::start();
+            }
+            let output = match (bt, &from_card) {
+                (None, _) => Output::Card,
+                (_, Some(_)) => Output::CardToHeadphones,
+                _ => Output::Headphones,
+            };
+            start(&tracks[i].path, output, from)
+        });
         match p {
             Ok(p) => {
                 *playing = Some((i, p));
@@ -280,7 +312,14 @@ pub fn run<P: Playback>(
             return Flow::Continue;
         }
         let ended = playing.as_mut().is_some_and(|(_, p)| p.ended());
-        if ended && wireless || looked.elapsed() >= Duration::from_secs(5) {
+        let cut = from_card.as_mut().is_some_and(|c| !c.runs());
+        if cut {
+            // at once: the card's own outputs would have the next track
+            playing = None;
+            from_card = None;
+            error = "The way to the headphones ended".into();
+        }
+        if cut || ended && wireless || looked.elapsed() >= Duration::from_secs(5) {
             looked = Instant::now();
             let now = bluetooth::headphones();
             if now != headphones {
@@ -288,7 +327,7 @@ pub fn run<P: Playback>(
                 bt_volume = headphones.as_deref().and_then(bluetooth::volume).unwrap_or(0);
                 if headphones.is_none() && wireless {
                     // never go on aloud on the loudspeaker by itself
-                    if playing.take().is_some() {
+                    if playing.take().is_some() || cut {
                         error = "The Bluetooth headphones are gone".into();
                     }
                     wireless = false;
@@ -310,7 +349,7 @@ pub fn run<P: Playback>(
                     Some(s) => s.step(true),
                     None => (*i + 1) % tracks.len(),
                 };
-                play(next, bt.as_deref(), 0.0, &mut playing, &mut error);
+                play(next, bt.as_deref(), 0.0, &mut playing, &mut from_card, &mut error);
                 started = Instant::now();
             }
         }
@@ -322,7 +361,7 @@ pub fn run<P: Playback>(
                     if let Some(s) = &mut shuffle {
                         s.start(&tracks, &folder, Some(*i));
                     }
-                    play(*i, bt.as_deref(), 0.0, &mut playing, &mut error);
+                    play(*i, bt.as_deref(), 0.0, &mut playing, &mut from_card, &mut error);
                 }
                 Entry::Folder(path, _) => {
                     folder = path.clone();
@@ -368,7 +407,7 @@ pub fn run<P: Playback>(
                     Some(s) => s.step(forward),
                     None => (i + if forward { 1 } else { n - 1 }) % n,
                 };
-                play(next, bt.as_deref(), 0.0, &mut playing, &mut error);
+                play(next, bt.as_deref(), 0.0, &mut playing, &mut from_card, &mut error);
             }
             (None, _) if toggle || step.is_some() => {
                 // what is selected; of a folder its first track, or a random one
@@ -378,7 +417,7 @@ pub fn run<P: Playback>(
                     (e, None) => e.map_or(0, Entry::first),
                     (None, _) => 0,
                 };
-                play(i, bt.as_deref(), 0.0, &mut playing, &mut error);
+                play(i, bt.as_deref(), 0.0, &mut playing, &mut from_card, &mut error);
             }
             _ => {
                 if let (true, Some((_, p))) = (toggle, &mut playing) {
@@ -442,7 +481,7 @@ pub fn run<P: Playback>(
                     // the other device is another player: go on there where this one was
                     if let Some((i, p)) = &playing {
                         let (i, from, paused) = (*i, p.position().0, p.paused());
-                        play(i, bt.as_deref(), from, &mut playing, &mut error);
+                        play(i, bt.as_deref(), from, &mut playing, &mut from_card, &mut error);
                         if let (true, Some((_, p))) = (paused, &mut playing) {
                             p.toggle_pause();
                         }
@@ -451,11 +490,13 @@ pub fn run<P: Playback>(
             }
         }
         if playing.is_none() {
+            from_card = None;
             flock(libc::LOCK_UN);
         }
         Flow::Continue
     })?;
     drop(playing);
+    drop(from_card);
     Ok(())
 }
 

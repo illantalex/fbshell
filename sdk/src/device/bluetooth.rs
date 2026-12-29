@@ -7,13 +7,18 @@
 //! play to instead of "bluealsa", the headphones connected last, and `manage`, a command for other
 //! headphones and speakers: `manage devices` lists the paired ones as "ADDRESS connected|paired
 //! NAME", `manage search` those in pairing mode as "ADDRESS NAME", and `manage pair ADDRESS PIN`,
-//! `connect ADDRESS` and `forget ADDRESS` do that; what goes wrong is their last line.
+//! `connect ADDRESS` and `forget ADDRESS` do that; what goes wrong is their last line. `card`, for
+//! a sound card that can hand back what it plays: a command that passes it on to the headphones,
+//! with the card's equalizer, and keeps the card itself silent. It says "playing" when it is ready
+//! and runs until it gets SIGTERM.
 
 use super::run;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 const CONF: &str = "/etc/fbshell/bluetooth.conf";
 /// What the last command said
@@ -118,6 +123,50 @@ pub fn prioritize(cmd: &mut Command) -> &mut Command {
             libc::sched_setscheduler(0, libc::SCHED_FIFO, &p);
             Ok(())
         })
+    }
+}
+
+/// What the sound card plays goes to the headphones, and not to its own outputs, while this lives.
+pub struct FromCard(Child);
+
+impl FromCard {
+    /// None if this phone cannot do that, or not now: then play to [`device`]. Takes a second or two.
+    pub fn start() -> Option<FromCard> {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &format!("exec {}", conf("card")?)]);
+        unsafe {
+            cmd.pre_exec(|| {
+                // also when this app is killed
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+        let child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+        let mut this = FromCard(child.ok()?);
+        let out = this.0.stdout.take()?;
+        let (tell, told) = mpsc::channel();
+        std::thread::spawn(move || {
+            // to its end, so that the command can go on writing
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = tell.send(line);
+            }
+        });
+        let ready = told.recv_timeout(Duration::from_secs(10)).is_ok_and(|l| l == "playing");
+        (ready && this.runs()).then_some(this)
+    }
+
+    /// Not any more when the headphones are gone
+    pub fn runs(&mut self) -> bool {
+        matches!(self.0.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for FromCard {
+    fn drop(&mut self) {
+        if self.runs() {
+            unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+        }
+        let _ = self.0.wait();
     }
 }
 
