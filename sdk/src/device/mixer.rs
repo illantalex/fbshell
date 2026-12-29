@@ -89,6 +89,6 @@ pub fn outputs(items: &[String]) -> Vec<(usize, &str)> {
         .iter()
         .map(String::as_str)
         .enumerate()
-        .filter(|(_, name)| !matches!(*name, "Earpiece" | "Speakerphone" | "Headset"))
+        .filter(|(_, name)| !matches!(*name, "Earpiece" | "Speakerphone" | "Headset" | "Bluetooth"))
         .collect()
 }
