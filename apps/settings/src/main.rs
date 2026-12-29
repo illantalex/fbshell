@@ -1,8 +1,8 @@
 //! Settings: display and keypad light, sound volume, output and equalizer, Wi-Fi (on/off, networks,
-//! password, power save), time zone, and about the phone. Back goes up a page.
+//! password, power save), Bluetooth headphones, time zone, and about the phone. Back goes up a page.
 
 use fbshell_sdk::device::mixer::{self, Kind};
-use fbshell_sdk::device::{timezone, wifi, Backlight, Led};
+use fbshell_sdk::device::{bluetooth, timezone, wifi, Backlight, Led};
 use fbshell_sdk::ui::{fit, App, Flow, Frame, Rect};
 use std::fs;
 use std::time::Duration;
@@ -18,6 +18,7 @@ enum Page {
     Wifi,
     Networks,
     Password(String),
+    Bluetooth,
     Zone(String),
     About,
 }
@@ -34,6 +35,9 @@ struct State {
     message: String,
     /// ask for an address once associated
     want_dhcp: bool,
+    /// Bluetooth is being switched on (true) or off
+    switching: Option<(bool, std::process::Child)>,
+    headphones: Option<String>,
 }
 
 fn read(path: &str) -> String {
@@ -90,6 +94,25 @@ impl State {
     }
 }
 
+/// Where Bluetooth stands, after looking whether a start or stop has ended
+fn bluetooth_state(s: &mut State) -> String {
+    if let Some((on, child)) = &mut s.switching {
+        if matches!(child.try_wait(), Ok(None)) {
+            return if *on { "Connecting" } else { "Switching off" }.into();
+        }
+        s.switching = None;
+        s.headphones = bluetooth::headphones();
+    }
+    if s.headphones.is_some() {
+        "Headphones connected"
+    } else if bluetooth::is_on() {
+        "On, no headphones"
+    } else {
+        "Off"
+    }
+    .into()
+}
+
 fn menu(f: &mut Frame, s: &mut State) {
     f.header("Settings");
     let backlight = Backlight::backlight().map(|b| format!("Brightness {}/{}", b.get(), b.max)).unwrap_or_default();
@@ -103,16 +126,20 @@ fn menu(f: &mut Frame, s: &mut State) {
         (_, Some(st)) if st == "COMPLETED" => format!("Connected: {}", s.wifi.get("ssid").cloned().unwrap_or_default()),
         (_, st) => format!("On, {}", st.map(|s| s.to_lowercase()).unwrap_or_else(|| "starting".into())),
     };
-    let items = vec![
+    let mut items = vec![
         ("Display".to_string(), backlight),
         ("Sound".to_string(), sound.unwrap_or_default()),
         ("Wi-Fi".to_string(), wifi),
         ("Time zone".to_string(), timezone::current().unwrap_or_else(|| "unknown".into())),
         ("About".to_string(), "Phone, system, battery".to_string()),
     ];
+    let mut pages = vec![Page::Display, Page::Sound, Page::Wifi, Page::Zone(String::new()), Page::About];
+    if bluetooth::available() {
+        items.insert(3, ("Bluetooth".to_string(), bluetooth_state(s)));
+        pages.insert(3, Page::Bluetooth);
+    }
     if let Some(i) = f.list(Rect::new(0, 2, 40, 20), &items, &mut s.sel, &mut s.top) {
-        let page = [Page::Display, Page::Sound, Page::Wifi, Page::Zone(String::new()), Page::About];
-        s.go(page.into_iter().nth(i).unwrap());
+        s.go(pages.swap_remove(i));
     }
 }
 
@@ -235,6 +262,43 @@ fn wifi_page(f: &mut Frame, s: &mut State) {
     }
 }
 
+fn bluetooth_page(f: &mut Frame, s: &mut State) {
+    f.header("Bluetooth");
+    let t = f.theme();
+    let state = bluetooth_state(s);
+    let busy = s.switching.is_some();
+    let on = bluetooth::is_on();
+    let mut switch = None;
+    if f.toggle(Rect::new(2, 2, 36, 3), if on { "Bluetooth on" } else { "Bluetooth off" }, on) {
+        switch = Some(!on);
+    }
+    f.label(2, 6, &format!("State: {state}"), t.fg);
+    if on && s.headphones.is_none() && f.button(Rect::new(2, 8, 36, 3), "Connect the headphones") {
+        switch = Some(true);
+    }
+    if let (Some(on), false) = (switch, busy) {
+        match bluetooth::switch(on) {
+            Ok(child) => {
+                s.switching = Some((on, child));
+                s.message.clear();
+            }
+            Err(e) => s.message = e.to_string(),
+        }
+    }
+    if let Some(pcm) = &s.headphones {
+        if let Some(mut v) = bluetooth::volume(pcm) {
+            f.label(2, 8, &format!("Volume: {v}"), t.fg);
+            if f.slider(Rect::new(2, 10, 36, 2), &mut v, 1, bluetooth::volume_max()) {
+                let _ = bluetooth::set_volume(pcm, v);
+            }
+        }
+    }
+    f.label(2, 14, &fit(&bluetooth::message(), 36), t.dim);
+    if !s.message.is_empty() {
+        f.label(2, 20, &fit(&s.message, 36), t.bad);
+    }
+}
+
 fn networks(f: &mut Frame, s: &mut State) {
     f.header("Wi-Fi networks");
     let t = f.theme();
@@ -352,11 +416,16 @@ fn main() -> std::io::Result<()> {
         show_password: false,
         message: String::new(),
         want_dhcp: false,
+        switching: None,
+        headphones: bluetooth::headphones(),
     };
     s.refresh_wifi();
     App::new()?.tick(Duration::from_secs(2)).run(|f: &mut Frame| {
         if f.event == fbshell_sdk::ui::Event::Tick {
             s.refresh_wifi();
+            if matches!(s.page, Page::Menu | Page::Bluetooth) {
+                s.headphones = bluetooth::headphones();
+            }
             if let (Page::Networks, Some(i)) = (&s.page, &s.iface) {
                 s.networks = wifi::scan_results(i);
             }
@@ -378,6 +447,7 @@ fn main() -> std::io::Result<()> {
             Page::Sound => sound(f, &mut s),
             Page::Equalizer => equalizer(f, &mut s),
             Page::Wifi => wifi_page(f, &mut s),
+            Page::Bluetooth => bluetooth_page(f, &mut s),
             Page::Networks => networks(f, &mut s),
             Page::Password(ssid) => {
                 let ssid = ssid.clone();

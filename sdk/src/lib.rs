@@ -8,9 +8,11 @@
 //!   text fields, big digits) driven by the keypad, a jog dial or touch;
 //! - [`device`]: the phone's hardware through standard Linux interfaces (backlight and LEDs,
 //!   ALSA mixer, WAV and Opus recording, V4L2 FM tuner, Wi-Fi through wpa_supplicant, time zone,
-//!   power and kexec).
+//!   power and kexec, Bluetooth headphones);
+//! - [`player`]: a whole player app around a program that plays.
 //!
 //! Add the app to fbshell's launcher.conf (`My app = /usr/local/bin/my-app`).
 
 pub mod device;
+pub mod player;
 pub mod ui;

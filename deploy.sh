@@ -10,7 +10,7 @@
 #
 # Binaries go to /usr/local/bin, examples/launcher.conf to /etc/fbshell/launcher.conf, and on
 # a P1i examples/power-p1i.conf to /etc/fbshell/power.conf and recorder-p1i.conf to
-# recorder.conf.
+# recorder.conf, bluetooth-p1i.conf to bluetooth.conf.
 # A running fbshell keeps its old binary until it is restarted.
 set -e
 
@@ -22,7 +22,7 @@ if [ "$1" = --console ]; then
 fi
 HOST=${1:-root@192.168.7.2}
 R=target/armv5te-unknown-linux-gnueabi/release
-BINS="fbshell fbshell-flashlight fbshell-radio fbshell-music fbshell-settings fbshell-power fbshell-recorder"
+BINS="fbshell fbshell-flashlight fbshell-radio fbshell-music fbshell-tracker fbshell-settings fbshell-power fbshell-recorder"
 
 for b in $BINS; do
 	[ -f $R/$b ] || { echo "$R/$b missing: run ./build.sh first"; exit 1; }
@@ -36,6 +36,8 @@ ssh "$HOST" 'grep -q P1i /proc/device-tree/model 2>/dev/null && cat > /etc/fbshe
 # and its microphone needs the modem
 ssh "$HOST" 'grep -q P1i /proc/device-tree/model 2>/dev/null && cat > /etc/fbshell/recorder.conf || cat >/dev/null' \
 	< examples/recorder-p1i.conf
+ssh "$HOST" 'grep -q P1i /proc/device-tree/model 2>/dev/null && cat > /etc/fbshell/bluetooth.conf || cat >/dev/null' \
+	< examples/bluetooth-p1i.conf
 ssh "$HOST" 'mkdir -p /usr/local/sbin && cat > /usr/local/sbin/fbshell-console &&
 	chmod +x /usr/local/sbin/fbshell-console' < examples/fbshell-console
 if [ -n "$CONSOLE" ]; then

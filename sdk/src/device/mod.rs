@@ -1,6 +1,7 @@
 //! Device access for apps, through the standard Linux interfaces (sysfs, ALSA, V4L2,
-//! wpa_supplicant), so that apps work on any phone that has the hardware.
+//! wpa_supplicant, BlueALSA), so that apps work on any phone that has the hardware.
 
+pub mod bluetooth;
 pub mod mixer;
 pub mod opus;
 pub mod power;
