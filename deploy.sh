@@ -22,7 +22,7 @@ if [ "$1" = --console ]; then
 fi
 HOST=${1:-root@192.168.7.2}
 R=target/armv5te-unknown-linux-gnueabi/release
-BINS="fbshell fbshell-flashlight fbshell-radio fbshell-music fbshell-tracker fbshell-settings fbshell-power fbshell-recorder"
+BINS="fbshell fbshell-flashlight fbshell-radio fbshell-music fbshell-tracker fbshell-settings fbshell-power fbshell-recorder fbshell-camera"
 
 for b in $BINS; do
 	[ -f $R/$b ] || { echo "$R/$b missing: run ./build.sh first"; exit 1; }

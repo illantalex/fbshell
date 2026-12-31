@@ -83,6 +83,8 @@ pub struct Framebuffer {
     green: Bitfield,
     blue: Bitfield,
     row: Vec<u8>,
+    /// the canvas's own format, 0x00RRGGBB: rows are copied as they are
+    same: bool,
 }
 
 fn ioctl<T>(file: &File, req: libc::c_ulong, arg: &mut T) -> io::Result<()> {
@@ -137,6 +139,9 @@ impl Framebuffer {
             green: var.green,
             blue: var.blue,
             row: vec![0; width * bytes],
+            same: bytes == 4
+                && [(var.red, 16), (var.green, 8), (var.blue, 0)].iter().all(|(f, o)| f.offset == *o && f.length == 8)
+                && cfg!(target_endian = "little"),
         })
     }
 
@@ -151,16 +156,19 @@ impl Framebuffer {
     pub fn present(&mut self, canvas: &Canvas, y0: usize, y1: usize) {
         for y in y0..y1.min(self.height) {
             let src = &canvas.px[y * canvas.w..][..self.width];
+            let off = self.origin + y * self.stride;
+            if off + self.row.len() > self.len {
+                break;
+            }
+            if self.same {
+                unsafe { ptr::copy_nonoverlapping(src.as_ptr() as *const u8, self.map.add(off), self.row.len()) };
+                continue;
+            }
             for (x, &rgb) in src.iter().enumerate() {
                 let v = self.pixel(rgb).to_le_bytes();
                 self.row[x * self.bytes..][..self.bytes].copy_from_slice(&v[..self.bytes]);
             }
-            let off = self.origin + y * self.stride;
-            if off + self.row.len() <= self.len {
-                unsafe {
-                    ptr::copy_nonoverlapping(self.row.as_ptr(), self.map.add(off), self.row.len())
-                };
-            }
+            unsafe { ptr::copy_nonoverlapping(self.row.as_ptr(), self.map.add(off), self.row.len()) };
         }
     }
 }

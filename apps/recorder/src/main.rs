@@ -10,10 +10,9 @@
 use fbshell_sdk::device::mixer::{self, Kind};
 use fbshell_sdk::device::opus;
 use fbshell_sdk::device::sound::{self, Format, Playing, Recorder, Recording};
+use fbshell_sdk::device::storage;
 use fbshell_sdk::ui::{fit, App, Flow, Frame, Rect};
-use std::ffi::CString;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -84,13 +83,7 @@ fn size(bytes: u64) -> String {
 
 /// Seconds that still fit into the folder's file system
 fn room(folder: &Path, bytes_per_second: u32) -> Option<f32> {
-    let existing = folder.ancestors().find(|p| p.exists())?;
-    let c = CString::new(existing.as_os_str().as_bytes()).ok()?;
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
-        return None;
-    }
-    Some((st.f_bavail as f64 * st.f_frsize as f64 / bytes_per_second as f64) as f32)
+    Some((storage::free(folder)? as f64 / bytes_per_second as f64) as f32)
 }
 
 /// A new name for a recording as a file name, or why it cannot be one.

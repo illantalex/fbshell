@@ -1,0 +1,9 @@
+[package]
+name = "fbshell-camera"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+libc = "0.2"
+fbshell-sdk = { path = "../../sdk" }

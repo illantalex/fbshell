@@ -2,6 +2,7 @@
 //! vt100 parser and drawn in character cells.
 
 use crate::canvas::Canvas;
+use crate::picture::{Announced, Filter, Picture};
 use embedded_graphics::mono_font::iso_8859_1::FONT_6X12;
 use std::ffi::CString;
 use std::fs::File;
@@ -52,6 +53,11 @@ pub struct Session {
     parser: vt100::Parser,
     rows: u16,
     cols: u16,
+    filter: Filter,
+    text: Vec<u8>,
+    pub picture: Option<Picture>,
+    /// there was output other than a new picture: the cells need drawing
+    pub changed: bool,
 }
 
 impl Session {
@@ -105,6 +111,10 @@ impl Session {
             parser: vt100::Parser::new(rows, cols, SCROLLBACK),
             rows,
             cols,
+            filter: Filter::default(),
+            text: Vec::new(),
+            picture: None,
+            changed: false,
         })
     }
 
@@ -118,11 +128,34 @@ impl Session {
         loop {
             match self.master.read(&mut buf) {
                 Ok(0) => return false,
-                Ok(n) => self.parser.process(&buf[..n]),
+                Ok(n) => self.take(&buf[..n]),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => return false, // EIO: the program has exited
             }
+        }
+    }
+
+    fn take(&mut self, output: &[u8]) {
+        self.text.clear();
+        let announced = self.filter.feed(output, &mut self.text);
+        if !self.text.is_empty() {
+            self.parser.process(&self.text);
+            self.changed = true;
+        }
+        match announced {
+            Some(Announced::Show { name, col, row, w, h, seq }) => {
+                self.picture = Picture::load(self.picture.take(), &name, (col, row), (w, h), seq).ok();
+            }
+            Some(Announced::Hide) => {
+                self.changed |= self.picture.take().is_some();
+            }
+            None => {}
+        }
+        // a picture belongs to the program's own screen, not to the shell's behind it
+        if self.picture.is_some() && !self.parser.screen().alternate_screen() {
+            self.picture = None;
+            self.changed = true;
         }
     }
 

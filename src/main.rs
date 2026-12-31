@@ -18,6 +18,7 @@ mod display;
 mod fb;
 mod launcher;
 mod lockscreen;
+mod picture;
 mod softkeys;
 mod status;
 mod symbols;
@@ -59,6 +60,21 @@ fn incomplete_escape(input: &[u8]) -> bool {
         [b'[', rest @ ..] => !rest.iter().any(|b| b.is_ascii_alphabetic() || *b == b'~'),
         _ => false,
     }
+}
+
+/// Input without the camera key (typed as F11 half and F12 fully pressed): only for the program
+/// on screen. In a pocket it must not wake the display, and the launcher would see the digits.
+fn without_camera_key(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(&b) = rest.first() {
+        let n = if rest.starts_with(b"\x1b[23~") || rest.starts_with(b"\x1b[24~") { 5 } else { 1 };
+        if n == 1 {
+            out.push(b);
+        }
+        rest = &rest[n..];
+    }
+    out
 }
 
 /// The virtual console number of stdin, if it is one.
@@ -384,6 +400,7 @@ impl App {
                 let top = self.keys.top();
                 self.canvas.fill(0, BAR_H as i32, self.canvas.w as i32, top - BAR_H as i32, 0);
                 self.running[i].session.draw(&mut self.canvas, BAR_H as i32);
+                self.picture();
                 if self.symbols.open {
                     self.symbols.draw(&mut self.canvas);
                 }
@@ -397,6 +414,30 @@ impl App {
         }
         let h = self.canvas.h;
         self.fb.present(&self.canvas, 0, h);
+        self.answer();
+    }
+
+    /// Put the program's picture on the canvas; the rows it covers.
+    fn picture(&mut self) -> (usize, usize) {
+        let bottom = self.keys.top() as usize;
+        let picture = self.view.and_then(|i| self.running[i].session.picture.as_ref());
+        picture.map_or((0, 0), |p| p.draw(&mut self.canvas, BAR_H, bottom, (CELL_W, CELL_H)))
+    }
+
+    /// Tell the program that its picture is on the display.
+    fn answer(&mut self) {
+        if let Some(s) = self.session() {
+            if let Some(a) = s.picture.as_mut().and_then(picture::Picture::answer) {
+                s.send(a.as_bytes());
+            }
+        }
+    }
+
+    /// Only the picture is new: a viewfinder's next frame.
+    fn draw_picture(&mut self) {
+        let (y0, y1) = self.picture();
+        self.fb.present(&self.canvas, y0, y1);
+        self.answer();
     }
 }
 
@@ -525,11 +566,21 @@ fn main() -> io::Result<()> {
 
         let ready: Vec<bool> = fds[4..].iter().map(|f| f.revents != 0).collect();
         if ready.iter().any(|&r| r) {
-            let shown = app.view.map(|v| ready[v]).unwrap_or(false);
             let before = app.running.len();
             app.pump(&ready);
             // only output on screen (or a program gone) needs a redraw
-            dirty |= shown || app.running.len() != before;
+            dirty |= app.running.len() != before;
+            let covered = app.symbols_open();
+            if let Some(s) = app.session() {
+                dirty |= std::mem::take(&mut s.changed);
+                if s.picture.as_ref().is_some_and(picture::Picture::waiting) {
+                    if covered {
+                        dirty = true;
+                    } else if app.on && !app.locked && !dirty {
+                        app.draw_picture();
+                    }
+                }
+            }
         }
         if fds[1].revents != 0 {
             let touches = touch.as_mut().map(Touchscreen::read).unwrap_or_default();
@@ -555,6 +606,9 @@ fn main() -> io::Result<()> {
                 if !incomplete_escape(&input) || unsafe { libc::poll(&mut more, 1, 50) } <= 0 {
                     break;
                 }
+            }
+            if !app.on || app.locked || app.view.is_none() {
+                input = without_camera_key(&input);
             }
             if !input.is_empty() {
                 if !app.on {

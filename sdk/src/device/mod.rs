@@ -2,11 +2,13 @@
 //! wpa_supplicant, BlueALSA), so that apps work on any phone that has the hardware.
 
 pub mod bluetooth;
+pub mod camera;
 pub mod mixer;
 pub mod opus;
 pub mod power;
 pub mod radio;
 pub mod sound;
+pub mod storage;
 pub mod sysfs;
 pub mod timezone;
 pub mod wifi;

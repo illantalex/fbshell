@@ -1,6 +1,6 @@
 //! Recording and playing WAV and Opus files, through `arecord` and `aplay` (alsa-utils).
 
-use super::opus;
+use super::{opus, storage};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -40,8 +40,6 @@ pub fn capture_rates(card: u32) -> Vec<u32> {
     }
 }
 
-const CARD: &str = "/media/card";
-
 /// Where recordings go: `folder` in /etc/fbshell/recorder.conf, else `Recordings` on the memory
 /// card if one is mounted, else in the home folder.
 pub fn recordings_folder() -> PathBuf {
@@ -49,11 +47,7 @@ pub fn recordings_folder() -> PathBuf {
     if let Some(f) = configured_folder(&conf) {
         return f;
     }
-    let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
-    if mounts.lines().any(|l| l.split(' ').nth(1) == Some(CARD)) {
-        return Path::new(CARD).join("Recordings");
-    }
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".into())).join("Recordings")
+    storage::folder("Recordings")
 }
 
 fn configured_folder(conf: &str) -> Option<PathBuf> {

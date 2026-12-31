@@ -20,7 +20,9 @@
 //! widget under the finger. Back (Ctrl-C) or Esc that no widget used ends `run`.
 
 use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub type Color = u32;
@@ -89,6 +91,8 @@ pub enum Key {
     /// Ctrl-C: the phone's Back key
     Back,
     Ctrl(char),
+    /// F11 and F12: a camera key half and fully pressed (the P1i's)
+    F(u8),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -102,11 +106,13 @@ pub enum TouchKind {
 pub enum Event {
     /// a redraw without input (the first frame, or after a focus change)
     None,
-    /// the tick interval passed (see [`App::tick`])
+    /// the tick interval passed (see [`App::tick`]), or a [`Waker`] was used
     Tick,
     Key(Key),
     /// a touch at a cell (column, row)
     Touch(TouchKind, u16, u16),
+    /// a [`Picture`](crate::picture::Picture) with this number is on the display
+    Shown(u32),
 }
 
 pub enum Flow {
@@ -213,17 +219,27 @@ fn parse(input: &[u8], out: &mut Vec<Event>) {
                         }
                         continue;
                     }
-                    let k = match input[i + 1] {
-                        b'A' => Some(Key::Up),
-                        b'B' => Some(Key::Down),
-                        b'C' => Some(Key::Right),
-                        b'D' => Some(Key::Left),
-                        _ => None,
-                    };
-                    i += 2;
-                    match k {
-                        Some(k) => k,
-                        None => continue,
+                    // parameters up to a final byte
+                    let start = i + 1;
+                    let Some(len) = input[start..].iter().position(|c| (0x40..=0x7e).contains(c)) else { break };
+                    let (body, last) = (&input[start..start + len], input[start + len]);
+                    i = start + len + 1;
+                    let number = |b: &[u8]| std::str::from_utf8(b).ok().and_then(|s| s.parse::<u32>().ok());
+                    match (body, last) {
+                        (_, b'A') => Key::Up,
+                        (_, b'B') => Key::Down,
+                        (_, b'C') => Key::Right,
+                        (_, b'D') => Key::Left,
+                        ([b'?', seq @ ..], b'v') => {
+                            out.extend(number(seq).map(Event::Shown));
+                            continue;
+                        }
+                        (n, b'~') => match number(n) {
+                            Some(23) => Key::F(11),
+                            Some(24) => Key::F(12),
+                            _ => continue,
+                        },
+                        _ => continue,
                     }
                 } else {
                     Key::Esc
@@ -273,9 +289,22 @@ struct WidgetState {
     typed_at: Option<Instant>,
 }
 
+/// Makes the app draw a frame ([`Event::Tick`]) when another thread has news for it.
+#[derive(Clone)]
+pub struct Waker(Arc<OwnedFd>);
+
+impl Waker {
+    pub fn wake(&self) {
+        // full: it is about to wake up anyway
+        unsafe { libc::write(self.0.as_raw_fd(), [0u8].as_ptr().cast(), 1) };
+    }
+}
+
 pub struct App {
     term: Term,
     tick: Option<Duration>,
+    /// the reading end of the wakers' pipe
+    woken: Option<OwnedFd>,
     front: Vec<Cell>,
     back: Vec<Cell>,
     state: WidgetState,
@@ -300,6 +329,7 @@ impl App {
         Ok(App {
             term,
             tick: None,
+            woken: None,
             front: vec![Cell { ch: '\0', ..blank }; n],
             back: vec![blank; n],
             state: WidgetState::default(),
@@ -311,6 +341,18 @@ impl App {
     pub fn tick(mut self, interval: Duration) -> App {
         self.tick = Some(interval);
         self
+    }
+
+    /// For a thread that works in the background; instead of a tick, so that nothing wakes the
+    /// phone while there is no news.
+    pub fn waker(&mut self) -> io::Result<Waker> {
+        let mut fds = [0; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let [r, w] = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        self.woken = Some(r);
+        Ok(Waker(Arc::new(w)))
     }
 
     pub fn size(&self) -> (u16, u16) {
@@ -415,9 +457,14 @@ impl App {
                 Some(t) => t.saturating_duration_since(Instant::now()).as_millis() as i32,
                 None => -1,
             };
-            let mut pfd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
-            let n = unsafe { libc::poll(&mut pfd, 1, timeout) };
-            if n > 0 {
+            let woken = self.woken.as_ref().map_or(-1, |w| w.as_raw_fd());
+            let mut pfd = [0, woken].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+            let n = unsafe { libc::poll(pfd.as_mut_ptr(), 2, timeout) };
+            if n > 0 && pfd[1].revents & libc::POLLIN != 0 {
+                while unsafe { libc::read(woken, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) } > 0 {}
+                events.push(Event::Tick);
+            }
+            if n > 0 && pfd[0].revents != 0 {
                 let mut input = Vec::new();
                 loop {
                     let r = unsafe { libc::read(0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
@@ -810,7 +857,16 @@ pub fn fit(text: &str, width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::jump_to;
+    use super::{jump_to, parse, Event, Key};
+
+    #[test]
+    fn sequences() {
+        let mut ev = Vec::new();
+        parse(b"\x1b[A\x1b[23~\x1b[24~\x1b[3~\x1b[?17vx\x1b[H\x1bOC\x1b[1;5D\x1b", &mut ev);
+        let k = Event::Key;
+        let want = [k(Key::Up), k(Key::F(11)), k(Key::F(12)), Event::Shown(17), k(Key::Char('x')), k(Key::Right), k(Key::Left), k(Key::Esc)];
+        assert_eq!(ev, want);
+    }
 
     #[test]
     fn jumps() {

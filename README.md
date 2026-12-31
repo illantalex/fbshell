@@ -35,6 +35,7 @@ Built with the SDK below, in `apps/`:
 | `fbshell-tracker` | The same for tracker modules (MOD, XM, S3M, IT), through xmp |
 | `fbshell-radio` | FM tuner (`/dev/radio0`, V4L2): seek, fine tuning, signal, stereo, volume; remembers the station; records what is playing, in 48 kHz stereo (43 MB an hour as Opus), next to the sound recorder's files. Switches the card's `Audio Source` control to FM where there is one (the P1i after a handover with Symbian's FM radio playing) |
 | `fbshell-recorder` | Records the microphone (`arecord`) into Opus files, or WAV files if chosen or without `libopus0`, in the card's `Recordings` folder or `~/Recordings`: time, level, the room left; plays (`aplay`), renames and deletes them; offers the sample rates the sound card has (of 8, 16 and 48 kHz). An hour takes 7, 15 or 29 MB as Opus, 58, 115 or 346 MB as WAV. `/etc/fbshell/recorder.conf` can name commands that switch the microphone on and off (`examples/recorder-p1i.conf`) |
+| `fbshell-camera` | Viewfinder and photos (V4L2 cameras that give NV12 and JPEG): autofocus, zoom, brightness, white balance, the photo sizes the camera has, tall or wide photos (noted in the file, as the P1i cannot tell how it is held); shows and deletes the photos, which go into the card's `Photos` folder or `~/Photos`. Enter or the camera key takes a photo, the camera key half pressed focuses. The camera is off while the app is not on the display |
 | `fbshell-flashlight` | The torch / flash LED on and off, with its brightness; off when closed |
 | `fbshell-settings` | Display and keypad light, sound volume, output and equalizer, Wi-Fi (on/off, networks, password, DHCP, power save), Bluetooth headphones and speakers (on/off, volume, search, pair, connect, forget; only with `/etc/fbshell/bluetooth.conf`, `examples/bluetooth-p1i.conf`), time zone, about the phone |
 
@@ -51,8 +52,10 @@ The `fbshell-sdk` crate (`sdk/`) makes such programs phone apps in a few lines:
   fields, large digits. The keypad moves the focus (arrows, jog dial), Enter activates,
   touch acts directly, Back (Ctrl-C) closes the app or goes up a page.
 - `device`: the hardware through standard Linux interfaces: backlight and LEDs (sysfs), ALSA
-  mixer controls, WAV and Opus recording and playing, a V4L2 FM tuner, Wi-Fi through
-  wpa_supplicant, the time zone.
+  mixer controls, WAV and Opus recording and playing, a V4L2 FM tuner and camera, Wi-Fi
+  through wpa_supplicant, the time zone.
+- `picture`, `image`: pictures over the cells, such as a viewfinder, and what they are made
+  of: scaled camera frames, small versions of JPEG photos.
 
 ```rust
 use fbshell_sdk::ui::{App, Flow, Rect};
@@ -75,16 +78,25 @@ a touch, `Tick` with `App::tick`); widgets return what was done with them. Add a
 `apps/` (and to the workspace in `Cargo.toml`), build, and list it in the launcher:
 `Counter = /usr/local/bin/counter`.
 
+### Pictures
+
+A program can put a picture over its cells: it writes the pixels into a file in `/dev/shm`
+and announces it with an escape sequence, which other terminals ignore. fbshell draws it with
+its own screen, so it never covers the launcher or the lock screen, and answers as soon as it
+is on the display. No answer means that nobody sees the program: a camera can be switched off
+then. The `picture` module does this; the sequences are described in `src/picture.rs`.
+
 ## How it works
 
 fbshell runs on a virtual console. It switches the console to graphics mode, so the kernel
 draws no text over it, and draws everything itself on `/dev/fb0` (16, 24 or 32 bits per
-pixel). Keys are read from the console, so anything that types into it works: a keyboard,
-or a daemon that maps a phone keypad (on the P1i, `p1ikbd`). Touches come from the first
-evdev device with absolute X/Y and `BTN_TOUCH`, its reported range mapped to the screen, and
-only count while fbshell's console is in front. Terminal output goes through the
-[vt100](https://crates.io/crates/vt100) parser; arrow keys are sent in the application form
-when a program asks for it.
+pixel). Keys are read from the console, so anything that types into it works: a keyboard, or
+a daemon that maps a phone keypad (on the P1i, `p1ikbd`). A camera key is typed as F11 (half
+pressed) and F12; it goes only to the program on screen and does not wake the display.
+Touches come from the first evdev device with absolute X/Y and `BTN_TOUCH`, its reported
+range mapped to the screen, and only count while fbshell's console is in front. Terminal
+output goes through the [vt100](https://crates.io/crates/vt100) parser; arrow keys are sent
+in the application form when a program asks for it.
 
 Where the status comes from:
 

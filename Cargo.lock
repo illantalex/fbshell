@@ -59,6 +59,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fbshell-camera"
+version = "0.1.0"
+dependencies = [
+ "fbshell-sdk",
+ "libc",
+]
+
+[[package]]
 name = "fbshell-flashlight"
 version = "0.1.0"
 dependencies = [
