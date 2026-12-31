@@ -2,7 +2,8 @@
 //! The camera is on only while the viewfinder is on the display: fbshell says so after each
 //! picture, and without that answer the camera is switched off until it comes.
 
-use fbshell_sdk::device::camera::{Camera, Focus, JPEG, NV12};
+use fbshell_sdk::device::camera::{Camera, FlashFault, Focus, JPEG, NV12};
+use fbshell_sdk::device::power;
 use fbshell_sdk::device::sound::stamp;
 use fbshell_sdk::image::{self, Image, Scaler};
 use fbshell_sdk::picture::Picture;
@@ -21,6 +22,22 @@ const REVIEW: Duration = Duration::from_millis(1500);
 /// After this the camera may point at something else: focus again before a photo
 const FOCUS_HOLDS: Duration = Duration::from_secs(5);
 
+/// No flash from this battery level down: the P1i warns of a low battery here
+const FLASH_BATTERY: u8 = 20;
+
+/// Why the flash must not be used now.
+pub fn no_flash() -> Option<String> {
+    no_flash_at(power::battery_percent())
+}
+
+fn no_flash_at(battery: Option<u8>) -> Option<String> {
+    match battery {
+        Some(p) if p > FLASH_BATTERY => None,
+        Some(p) => Some(format!("battery at {p}%")),
+        None => Some("battery level unknown".into()),
+    }
+}
+
 /// The P1i's camera sits sideways: its picture is upright while the phone lies on its left
 /// side, the camera key on top. On the display it is always turned clockwise.
 pub const SIDEWAYS: bool = true;
@@ -29,8 +46,7 @@ pub enum Msg {
     /// from fbshell: this picture is on the display
     Shown(u32),
     Focus,
-    /// of this size; upright after this many quarter turns clockwise
-    Photo((usize, usize), u8),
+    Photo(Shot),
     Set(u32, i32),
     /// show a photo instead of the viewfinder
     View(PathBuf),
@@ -38,6 +54,14 @@ pub enum Msg {
     Empty,
     Viewfinder,
     Quit,
+}
+
+#[derive(Clone, Copy)]
+pub struct Shot {
+    pub size: (usize, usize),
+    /// upright after this many quarter turns clockwise
+    pub turns: u8,
+    pub flash: bool,
 }
 
 /// What the user interface shows of the thread.
@@ -81,8 +105,8 @@ struct Status {
     review: Option<Instant>,
     focusing: Option<Instant>,
     focused: Option<(Focus, Instant)>,
-    /// take one of this size and with these turns once focused
-    photo: Option<((usize, usize), u8)>,
+    /// take this one once focused
+    photo: Option<Shot>,
     settings: Vec<(u32, i32)>,
 }
 
@@ -147,8 +171,8 @@ impl Worker {
     fn handle(&mut self, m: Msg, s: &mut Status) {
         match m {
             Msg::Focus if s.focusing.is_none() && !s.paused => self.start_focus(s),
-            Msg::Photo(size, turns) if !s.paused => {
-                s.photo = Some((size, turns));
+            Msg::Photo(shot) if !s.paused => {
+                s.photo = Some(shot);
                 let fresh = s.focused.is_some_and(|(_, t)| t.elapsed() < FOCUS_HOLDS);
                 if s.focusing.is_none() && !fresh {
                     self.start_focus(s);
@@ -219,8 +243,8 @@ impl Worker {
         for (id, value) in s.settings.drain(..) {
             let _ = self.camera.set(id, value);
         }
-        if let (Some((size, turns)), true) = (s.photo, s.focusing.is_none()) {
-            return self.photo(s, size, turns);
+        if let (Some(shot), true) = (s.photo, s.focusing.is_none()) {
+            return self.photo(s, shot);
         }
         if !self.camera.streaming() {
             self.tell(|t| t.busy = Some("Starting"));
@@ -258,23 +282,43 @@ impl Worker {
         Ok(())
     }
 
-    fn photo(&mut self, s: &mut Status, size: (usize, usize), turns: u8) -> io::Result<()> {
+    fn photo(&mut self, s: &mut Status, shot: Shot) -> io::Result<()> {
         (s.photo, s.focused) = (None, None);
         self.tell(|t| (t.busy, t.message) = (Some("Taking the photo, hold still"), String::new()));
-        self.camera.start(JPEG, size, 1)?;
+        let mut dark = shot.flash.then(no_flash).flatten();
+        let flash = shot.flash && dark.is_none();
+        // off too: another program may have left it on
+        if self.camera.set_flash(flash).is_err() && flash {
+            dark = Some("it does not work".into());
+        }
+        let started = self.camera.start(JPEG, shot.size, 1);
+        if started.is_err() && flash {
+            let _ = self.camera.set_flash(false);
+        }
+        started?;
         let mut data = Vec::new();
         // focusing in the dark takes the camera's own way a few seconds; one frame may be damaged
         let taken = (0..3).any(|_| matches!(self.camera.frame(Duration::from_secs(8), &mut data), Ok(true)));
         self.camera.stop();
+        if flash {
+            // also what the camera does for other programs
+            let _ = self.camera.set_flash(false);
+        }
         if !taken || data.is_empty() {
             self.tell(|t| (t.busy, t.message) = (None, "The photo failed, please try again".into()));
             return Ok(());
         }
         self.tell(|t| t.busy = Some("Saving"));
-        let message = match save(&self.folder, &data, turns) {
+        let message = match save(&self.folder, &data, shot.turns) {
             Ok(path) => {
                 self.tell(|t| t.saved += 1);
-                format!("Saved, {} KB: {}", data.len().div_ceil(1024), path.file_stem().unwrap_or_default().to_string_lossy())
+                match (dark, self.camera.flash_fault().filter(|_| flash)) {
+                    (Some(why), _) => format!("No flash: {why}. Saved"),
+                    (_, Some(FlashFault::TooHot)) => "Saved. The flash is too hot now".into(),
+                    (_, Some(FlashFault::TooLong)) => "Saved. The flash ended too early".into(),
+                    (_, Some(FlashFault::Other)) => "Saved. The flash has a fault".into(),
+                    _ => format!("Saved, {} KB: {}", data.len().div_ceil(1024), path.file_stem().unwrap_or_default().to_string_lossy()),
+                }
             }
             Err(e) => format!("Not saved: {e}"),
         };
@@ -339,6 +383,12 @@ fn save(folder: &Path, data: &[u8], turns: u8) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flash_needs_battery() {
+        assert_eq!([no_flash_at(Some(21)), no_flash_at(Some(100))], [None, None]);
+        assert!([Some(20), Some(0), None].into_iter().all(|b| no_flash_at(b).is_some()));
+    }
 
     #[test]
     fn photos_get_names_of_their_own() {

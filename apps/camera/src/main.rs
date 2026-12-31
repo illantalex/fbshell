@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
-use worker::{Msg, State, Worker, SIDEWAYS};
+use worker::{no_flash, Msg, Shot, State, Worker, SIDEWAYS};
 
 /// The viewfinder in pixels and in fbshell's cells of 6x12, below the header
 const FINDER: (usize, usize) = (180, 240);
@@ -73,10 +73,12 @@ fn main() -> std::io::Result<()> {
     let whites = camera.white_balances();
     let zoom_range = camera.range(ZOOM).map_or(0, |(_, max)| max);
     let bright_range = camera.range(BRIGHTNESS);
+    let has_flash = camera.has_flash();
     let mut size = 0;
     let mut white = 0;
     // how the phone is held for the photos; it cannot tell
     let mut tall = true;
+    let mut flash = false;
     let mut zoom = 0i64;
     let mut bright = 0i64;
 
@@ -153,21 +155,27 @@ fn main() -> std::io::Result<()> {
                     _ => (false, false),
                 };
                 // the first one has the focus: Enter takes a photo
-                let button = |y: u16, h: u16| Rect::new(31, y, 9, h);
-                photo |= f.button(button(1, 5), "Photo");
-                focus |= f.button(button(7, 2), "Focus");
+                let mut rows = (1..).step_by(3);
+                let mut button = || Rect::new(31, rows.next().unwrap_or(0), 9, 2);
+                photo |= f.button(button(), "Photo");
+                focus |= f.button(button(), "Focus");
                 if photo {
-                    send(Msg::Photo(sizes[size], (SIDEWAYS && tall) as u8));
+                    send(Msg::Photo(Shot { size: sizes[size], turns: (SIDEWAYS && tall) as u8, flash }));
                 } else if focus {
                     send(Msg::Focus);
                 }
-                if f.button(button(10, 2), "Photos") {
+                if has_flash && f.toggle(button(), if flash { "Flash on" } else { "Flash off" }, flash) {
+                    let refused = if flash { None } else { no_flash() };
+                    flash = !flash && refused.is_none();
+                    state.lock().unwrap().message = refused.map_or(String::new(), |why| format!("No flash: {why}"));
+                }
+                if f.button(button(), "Photos") {
                     next = Some(Page::Photos);
                 }
-                if f.button(button(13, 2), if tall { "Tall" } else { "Wide" }) {
+                if f.button(button(), if tall { "Tall" } else { "Wide" }) {
                     tall = !tall;
                 }
-                if f.button(button(16, 2), &format!("{}x{}", sizes[size].0, sizes[size].1)) {
+                if f.button(button(), &format!("{}x{}", sizes[size].0, sizes[size].1)) {
                     size = (size + 1) % sizes.len();
                     free = room(&folder, sizes[size]);
                     let max = zoom_steps(&sizes, sizes[size], zoom_range) as i64;
@@ -177,7 +185,7 @@ fn main() -> std::io::Result<()> {
                     }
                 }
                 if let Some((_, name)) = whites.get(white) {
-                    if f.button(button(19, 2), if white == 0 { "WB Auto" } else { name }) {
+                    if f.button(button(), if white == 0 { "WB Auto" } else { name }) {
                         white = (white + 1) % whites.len();
                         send(Msg::Set(WHITE_BALANCE, whites[white].0));
                     }

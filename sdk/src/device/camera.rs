@@ -25,6 +25,12 @@ pub const ZOOM: u32 = 0x009a_090d;
 pub const WHITE_BALANCE: u32 = 0x009a_0914;
 const AUTO_FOCUS_START: u32 = 0x009a_091c;
 const AUTO_FOCUS_STATUS: u32 = 0x009a_091e;
+const FLASH_LED_MODE: u32 = 0x009c_0901;
+const FLASH_TIMEOUT: u32 = 0x009c_0906;
+const FLASH_INTENSITY: u32 = 0x009c_0907;
+const FLASH_FAULT: u32 = 0x009c_090a;
+/// a value of FLASH_LED_MODE
+const LED_MODE_FLASH: i32 = 1;
 
 /// The values of [`WHITE_BALANCE`] with their names.
 pub const WHITE_BALANCES: [(i32, &str); 6] =
@@ -35,6 +41,26 @@ pub enum Focus {
     Busy,
     Sharp,
     Failed,
+}
+
+/// Why a flash was left out or cut short.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FlashFault {
+    TooHot,
+    TooLong,
+    Other,
+}
+
+impl FlashFault {
+    fn from_bits(bits: i32) -> Option<FlashFault> {
+        match bits {
+            0 => None,
+            // the chip or the LED
+            b if b & (1 << 2 | 1 << 8) != 0 => Some(FlashFault::TooHot),
+            b if b & 1 << 1 != 0 => Some(FlashFault::TooLong),
+            _ => Some(FlashFault::Other),
+        }
+    }
 }
 
 #[repr(C)]
@@ -273,6 +299,29 @@ impl Camera {
         }
     }
 
+    pub fn has_flash(&self) -> bool {
+        let mut m = QueryMenu { id: FLASH_LED_MODE, index: LED_MODE_FLASH as u32, ..zeroed() };
+        self.ioctl(ioc::<QueryMenu>(WR, 37), &mut m).is_ok()
+    }
+
+    /// The flash for the next photo, as bright as the driver allows. The camera keeps the
+    /// setting, also for other programs: switch it off after the photo.
+    pub fn set_flash(&self, on: bool) -> io::Result<()> {
+        if on {
+            for id in [FLASH_INTENSITY, FLASH_TIMEOUT] {
+                if let Some((_, max)) = self.range(id) {
+                    self.set(id, max)?;
+                }
+            }
+        }
+        self.set(FLASH_LED_MODE, if on { LED_MODE_FLASH } else { 0 })
+    }
+
+    /// What was wrong with the last flash; ask after [`Camera::stop`].
+    pub fn flash_fault(&self) -> Option<FlashFault> {
+        self.get(FLASH_FAULT).ok().and_then(FlashFault::from_bits)
+    }
+
     pub fn streaming(&self) -> bool {
         self.streaming
     }
@@ -371,6 +420,13 @@ impl Drop for Camera {
 mod tests {
     use super::*;
     use std::mem::size_of;
+
+    #[test]
+    fn flash_faults() {
+        let f = FlashFault::from_bits;
+        assert_eq!([f(0), f(0x100), f(0x04), f(0x102)], [None, Some(FlashFault::TooHot), Some(FlashFault::TooHot), Some(FlashFault::TooHot)]);
+        assert_eq!([f(0x02), f(0x01)], [Some(FlashFault::TooLong), Some(FlashFault::Other)]);
+    }
 
     #[test]
     fn kernel_sizes() {
