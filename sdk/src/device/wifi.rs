@@ -173,29 +173,10 @@ pub fn disconnect(iface: &str) -> io::Result<()> {
     ok(request(iface, "DISCONNECT"))
 }
 
-/// udhcpc's script: address, routes and DNS. The Wi-Fi's two half routes go before another
-/// interface's default route (USB) without removing it, and vanish with the address; the
-/// name servers from before are put back by "deconfig".
-const DHCP_SCRIPT: &str = r#"#!/bin/sh
-# written by fbshell, run by udhcpc
-SAVED=/etc/fbshell/resolv.conf.saved
-case "$1" in
-bound|renew)
-	[ "$1" = renew ] || ip addr flush dev "$interface"
-	ip addr replace "$ip/${mask:-24}" dev "$interface"
-	if [ -n "$router" ]; then
-		ip route replace 0.0.0.0/1 via "${router%% *}" dev "$interface"
-		ip route replace 128.0.0.0/1 via "${router%% *}" dev "$interface"
-	fi
-	if [ -n "$dns" ]; then
-		[ -e "$SAVED" ] || cat /etc/resolv.conf > "$SAVED"
-		for d in $dns; do echo "nameserver $d"; done > /etc/resolv.conf
-	fi ;;
-deconfig)
-	ip addr flush dev "$interface"
-	[ ! -e "$SAVED" ] || { cat "$SAVED" > /etc/resolv.conf && rm "$SAVED"; } ;;
-esac
-"#;
+/// udhcpc's script: address, routes and DNS. The Wi-Fi carries the internet traffic only while
+/// it reaches the internet, or when nothing else (LTE modem, USB) could; private addresses
+/// always. The name servers from before are put back by "deconfig".
+const DHCP_SCRIPT: &str = include_str!("udhcpc.sh");
 /// Not in /run: Debian mounts it noexec, and udhcpc runs the script directly.
 const DHCP_SCRIPT_PATH: &str = "/etc/fbshell/udhcpc.sh";
 
