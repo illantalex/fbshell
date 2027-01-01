@@ -145,7 +145,10 @@ impl Session {
         }
         match announced {
             Some(Announced::Show { name, col, row, w, h, seq }) => {
+                let before = self.picture.as_ref().map(Picture::area);
                 self.picture = Picture::load(self.picture.take(), &name, (col, row), (w, h), seq).ok();
+                // the cells that only the one before covered
+                self.changed |= before.is_some() && before != self.picture.as_ref().map(Picture::area);
             }
             Some(Announced::Hide) => {
                 self.changed |= self.picture.take().is_some();

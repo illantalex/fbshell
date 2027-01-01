@@ -116,6 +116,11 @@ impl Picture {
         Ok(Picture { col: at.0, row: at.1, w: size.0, h: size.1, px, seq, answered: false })
     }
 
+    /// Column, row, width and height.
+    pub fn area(&self) -> (usize, usize, usize, usize) {
+        (self.col, self.row, self.w, self.h)
+    }
+
     /// Draw it on the canvas between the rows `top` and `bottom`, where the program's cells
     /// begin at `top`; returns the canvas rows it covers.
     pub fn draw(&self, c: &mut Canvas, top: usize, bottom: usize, cell: (usize, usize)) -> (usize, usize) {
