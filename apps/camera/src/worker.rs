@@ -2,6 +2,7 @@
 //! The camera is on only while the viewfinder is on the display: fbshell says so after each
 //! picture, and without that answer the camera is switched off until it comes.
 
+use crate::light::{centre, measured, Light, Measured, Source};
 use fbshell_sdk::device::camera::{Camera, FlashFault, Focus, JPEG, NV12};
 use fbshell_sdk::device::power;
 use fbshell_sdk::device::sound::stamp;
@@ -21,6 +22,12 @@ const ANSWER: Duration = Duration::from_secs(1);
 const REVIEW: Duration = Duration::from_millis(1500);
 /// After this the camera may point at something else: focus again before a photo
 const FOCUS_HOLDS: Duration = Duration::from_secs(5);
+
+/// With the steady light on, the frames get brighter after a quarter of a second, and the
+/// automatic exposure takes that back from half a second on
+const MEASURE: (Duration, u32) = (Duration::from_millis(450), 8);
+/// Frames until the automatic exposure has followed the steady light, on and off
+const SETTLE: (u32, u32) = (22, 9);
 
 /// No flash from this battery level down: the P1i warns of a low battery here
 const FLASH_BATTERY: u8 = 20;
@@ -45,7 +52,8 @@ pub const SIDEWAYS: bool = true;
 pub enum Msg {
     /// from fbshell: this picture is on the display
     Shown(u32),
-    Focus,
+    /// for a photo with flash?
+    Focus(bool),
     Photo(Shot),
     Set(u32, i32),
     /// show a photo instead of the viewfinder
@@ -86,6 +94,15 @@ pub struct Worker {
     pub at: (u16, u16),
     pub size: (usize, usize),
     pub view: (usize, usize),
+    pub light: Light,
+}
+
+/// The steady light has just been switched on.
+struct Measuring {
+    since: Instant,
+    frames: u32,
+    before: f32,
+    peak: f32,
 }
 
 enum Next {
@@ -103,11 +120,26 @@ struct Status {
     /// the viewfinder is not wanted: a photo is shown, or the camera failed
     paused: bool,
     review: Option<Instant>,
+    /// the middle's brightness in the last frame
+    centre: Option<f32>,
+    /// before focusing, for a photo with flash
+    measuring: Option<Measuring>,
+    /// with the focus, and as long as that holds
+    measured: Option<Measured>,
     focusing: Option<Instant>,
     focused: Option<(Focus, Instant)>,
     /// take this one once focused
     photo: Option<Shot>,
+    /// after this many frames
+    settle: u32,
     settings: Vec<(u32, i32)>,
+}
+
+impl Status {
+    /// focusing, or measuring for that
+    fn focuses(&self) -> bool {
+        self.focusing.is_some() || self.measuring.is_some()
+    }
 }
 
 impl Worker {
@@ -155,6 +187,7 @@ impl Worker {
                 }
                 Next::Timeout if s.unanswered.is_some() => {
                     s = Status { unanswered: s.unanswered, hidden: true, settings: s.settings, ..Status::default() };
+                    self.light.off();
                     self.camera.stop();
                     self.tell(|t| t.busy = None);
                 }
@@ -170,12 +203,17 @@ impl Worker {
 
     fn handle(&mut self, m: Msg, s: &mut Status) {
         match m {
-            Msg::Focus if s.focusing.is_none() && !s.paused => self.start_focus(s),
+            Msg::Focus(flash) if !s.focuses() && !s.paused => self.start_focus(s, flash),
             Msg::Photo(shot) if !s.paused => {
                 s.photo = Some(shot);
                 let fresh = s.focused.is_some_and(|(_, t)| t.elapsed() < FOCUS_HOLDS);
-                if s.focusing.is_none() && !fresh {
-                    self.start_focus(s);
+                let measured = s.measured.is_some() || !shot.flash || !self.can_measure();
+                if s.focuses() {
+                    // the photo comes after it
+                } else if fresh && measured {
+                    self.light_for(s, shot);
+                } else {
+                    self.start_focus(s, shot.flash);
                 }
             }
             Msg::Set(id, value) => {
@@ -184,6 +222,7 @@ impl Worker {
                 s.settings.push((id, value));
             }
             Msg::View(path) => {
+                self.light.off();
                 self.camera.stop();
                 *s = Status { paused: true, settings: std::mem::take(&mut s.settings), ..Status::default() };
                 self.tell(|t| t.busy = Some("Opening"));
@@ -196,12 +235,14 @@ impl Worker {
                 self.tell(|t| (t.busy, t.message) = (None, message.into()));
             }
             Msg::Empty => {
+                self.light.off();
                 self.camera.stop();
                 *s = Status { paused: true, settings: std::mem::take(&mut s.settings), ..Status::default() };
                 let _ = self.picture.hide();
                 self.tell(|t| *t = State { saved: t.saved, ..State::default() });
             }
             Msg::Viewfinder => {
+                self.light.off();
                 *s = Status { settings: std::mem::take(&mut s.settings), ..Status::default() };
                 self.tell(|t| *t = State { saved: t.saved, ..State::default() });
             }
@@ -210,6 +251,7 @@ impl Worker {
     }
 
     fn fail(&mut self, s: &mut Status, e: io::Error) {
+        self.light.off();
         self.camera.stop();
         let _ = self.picture.hide();
         *s = Status { paused: true, settings: std::mem::take(&mut s.settings), ..Status::default() };
@@ -225,17 +267,63 @@ impl Worker {
         Ok(())
     }
 
-    fn start_focus(&mut self, s: &mut Status) {
-        s.focused = None;
+    fn can_measure(&self) -> bool {
+        self.light.exists() && self.camera.flash_range().is_some() && no_flash().is_none()
+    }
+
+    /// For a photo with flash: with the steady light, and first measure what it does.
+    fn start_focus(&mut self, s: &mut Status, flash: bool) {
+        (s.focused, s.measured, s.settle) = (None, None, 0);
+        if let (true, true, Some(before)) = (flash, self.camera.streaming(), s.centre) {
+            if self.can_measure() && self.light.on() {
+                s.measuring = Some(Measuring { since: Instant::now(), frames: 0, before, peak: before });
+                self.tell(|t| (t.busy, t.message) = (Some("Focusing"), String::new()));
+                return;
+            }
+        }
+        self.focus(s);
+    }
+
+    fn focus(&mut self, s: &mut Status) {
         if !self.camera.can_focus() {
             s.focused = Some((Focus::Sharp, Instant::now()));
+            self.light_after_focus(s);
         } else if self.camera.streaming() && self.camera.start_focus().is_ok() {
             s.focusing = Some(Instant::now());
             self.tell(|t| (t.busy, t.message) = (Some("Focusing"), String::new()));
         } else {
             // not from here: the camera focuses by itself before a photo
             s.focused = s.photo.map(|_| (Focus::Failed, Instant::now()));
+            self.light.off();
         }
+    }
+
+    /// The steady light as a photo that is taken next needs it, and time for the exposure.
+    fn light_for(&mut self, s: &mut Status, shot: Shot) {
+        if shot.flash && s.measured.is_some_and(|m| m.source == Source::Steady) {
+            if !self.light.is_on() && self.light.on() {
+                s.settle = SETTLE.0;
+            }
+        } else {
+            self.light_off(s);
+        }
+        if s.settle > 0 {
+            self.tell(|t| t.busy = Some("Measuring the light"));
+        }
+    }
+
+    fn light_after_focus(&mut self, s: &mut Status) {
+        match s.photo {
+            Some(shot) => self.light_for(s, shot),
+            None => self.light_off(s),
+        }
+    }
+
+    fn light_off(&mut self, s: &mut Status) {
+        if self.light.is_on() && s.measured.is_some_and(|m| m.followed) {
+            s.settle = SETTLE.1;
+        }
+        self.light.off();
     }
 
     /// One frame of the viewfinder, or the photo that waits for the focus.
@@ -243,11 +331,13 @@ impl Worker {
         for (id, value) in s.settings.drain(..) {
             let _ = self.camera.set(id, value);
         }
-        if let (Some(shot), true) = (s.photo, s.focusing.is_none()) {
-            return self.photo(s, shot);
+        match s.photo {
+            Some(shot) if !s.focuses() && s.settle == 0 => return self.photo(s, shot),
+            _ => s.settle = s.settle.saturating_sub(1),
         }
         if !self.camera.streaming() {
             self.tell(|t| t.busy = Some("Starting"));
+            s.centre = None;
             self.camera.start(NV12, self.camera.viewfinder, 3)?;
             self.tell(|t| t.busy = None);
         }
@@ -257,6 +347,18 @@ impl Worker {
             Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(()), // the next one, then
             Err(e) => return Err(e),
         }
+        let now = centre(frame, self.camera.viewfinder);
+        s.centre = Some(now);
+        if let Some(m) = &mut s.measuring {
+            m.frames += 1;
+            m.peak = m.peak.max(now);
+            if m.since.elapsed() >= MEASURE.0 && m.frames >= MEASURE.1 {
+                let range = self.camera.flash_range().unwrap_or_default();
+                s.measured = Some(measured(m.before, m.peak, range));
+                s.measuring = None;
+                self.focus(s);
+            }
+        }
         // the driver takes a moment to say "busy"
         if s.focusing.is_some_and(|t| t.elapsed() > Duration::from_millis(200)) {
             let f = self.camera.focus();
@@ -265,11 +367,12 @@ impl Worker {
                 s.focused = Some((f, Instant::now()));
                 let message = if f == Focus::Sharp { "Sharp" } else { "Not sharp: too close or too dark?" };
                 self.tell(|t| (t.busy, t.message) = (None, message.into()));
+                self.light_after_focus(s);
             }
         }
         if scaler.nv12(frame, image) {
-            let color = match (s.focusing, s.focused) {
-                (Some(_), _) => Some(0xf0d040),
+            let color = match (s.focuses(), s.focused) {
+                (true, _) => Some(0xf0d040),
                 (_, Some((Focus::Sharp, t))) if t.elapsed() < FOCUS_HOLDS => Some(0x58c46a),
                 (_, Some((Focus::Failed, t))) if t.elapsed() < FOCUS_HOLDS => Some(0xe05050),
                 _ => None,
@@ -283,26 +386,36 @@ impl Worker {
     }
 
     fn photo(&mut self, s: &mut Status, shot: Shot) -> io::Result<()> {
-        (s.photo, s.focused) = (None, None);
+        let measured = s.measured.take();
+        (s.photo, s.focused, s.settle) = (None, None, 0);
         self.tell(|t| (t.busy, t.message) = (Some("Taking the photo, hold still"), String::new()));
         let mut dark = shot.flash.then(no_flash).flatten();
-        let flash = shot.flash && dark.is_none();
+        let full = self.camera.flash_range().map_or(0, |(_, max)| max);
+        let source = (shot.flash && dark.is_none()).then(|| measured.map_or(Source::Flash(full), |m| m.source));
+        let flash = match source {
+            Some(Source::Flash(ma)) => Some(ma),
+            _ => None,
+        };
+        if source != Some(Source::Steady) {
+            self.light.off();
+        }
         // off too: another program may have left it on
-        if self.camera.set_flash(flash).is_err() && flash {
+        if self.camera.set_flash(flash).is_err() && flash.is_some() {
             dark = Some("it does not work".into());
         }
         let started = self.camera.start(JPEG, shot.size, 1);
-        if started.is_err() && flash {
-            let _ = self.camera.set_flash(false);
+        if started.is_err() && flash.is_some() {
+            let _ = self.camera.set_flash(None);
         }
         started?;
         let mut data = Vec::new();
         // focusing in the dark takes the camera's own way a few seconds; one frame may be damaged
         let taken = (0..3).any(|_| matches!(self.camera.frame(Duration::from_secs(8), &mut data), Ok(true)));
         self.camera.stop();
-        if flash {
+        self.light.off();
+        if flash.is_some() {
             // also what the camera does for other programs
-            let _ = self.camera.set_flash(false);
+            let _ = self.camera.set_flash(None);
         }
         if !taken || data.is_empty() {
             self.tell(|t| (t.busy, t.message) = (None, "The photo failed, please try again".into()));
@@ -312,11 +425,19 @@ impl Worker {
         let message = match save(&self.folder, &data, shot.turns) {
             Ok(path) => {
                 self.tell(|t| t.saved += 1);
-                match (dark, self.camera.flash_fault().filter(|_| flash)) {
+                match (dark, self.camera.flash_fault().filter(|_| flash.is_some())) {
                     (Some(why), _) => format!("No flash: {why}. Saved"),
                     (_, Some(FlashFault::TooHot)) => "Saved. The flash is too hot now".into(),
                     (_, Some(FlashFault::TooLong)) => "Saved. The flash ended too early".into(),
                     (_, Some(FlashFault::Other)) => "Saved. The flash has a fault".into(),
+                    _ if source.is_some() => {
+                        let light = match flash {
+                            Some(ma) if ma < full => format!("flash {}%", ma * 100 / full),
+                            Some(_) => "full flash".into(),
+                            None => "close: soft light".into(),
+                        };
+                        format!("Saved, {} KB, {light}", data.len().div_ceil(1024))
+                    }
                     _ => format!("Saved, {} KB: {}", data.len().div_ceil(1024), path.file_stem().unwrap_or_default().to_string_lossy()),
                 }
             }

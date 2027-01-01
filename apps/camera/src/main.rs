@@ -2,6 +2,7 @@
 //! and a look at them. Enter or the camera key takes a photo, the camera key half pressed only
 //! focuses. The camera is off while the app is not on the display.
 
+mod light;
 mod worker;
 
 use fbshell_sdk::device::camera::{Camera, BRIGHTNESS, WHITE_BALANCE, ZOOM};
@@ -103,6 +104,7 @@ fn main() -> std::io::Result<()> {
         at: (FINDER_CELLS.x, FINDER_CELLS.y),
         size: FINDER,
         view: VIEW,
+        light: light::Light::new(),
     };
     let thread = std::thread::spawn(move || worker.run(rx));
 
@@ -162,7 +164,7 @@ fn main() -> std::io::Result<()> {
                 if photo {
                     send(Msg::Photo(Shot { size: sizes[size], turns: (SIDEWAYS && tall) as u8, flash }));
                 } else if focus {
-                    send(Msg::Focus);
+                    send(Msg::Focus(flash));
                 }
                 if has_flash && f.toggle(button(), if flash { "Flash on" } else { "Flash off" }, flash) {
                     let refused = if flash { None } else { no_flash() };

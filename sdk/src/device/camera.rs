@@ -304,17 +304,23 @@ impl Camera {
         self.ioctl(ioc::<QueryMenu>(WR, 37), &mut m).is_ok()
     }
 
-    /// The flash for the next photo, as bright as the driver allows. The camera keeps the
+    /// The flash's weakest and strongest current in mA.
+    pub fn flash_range(&self) -> Option<(i32, i32)> {
+        self.range(FLASH_INTENSITY)
+    }
+
+    /// The flash for the next photo with this current in mA, or none. The camera keeps the
     /// setting, also for other programs: switch it off after the photo.
-    pub fn set_flash(&self, on: bool) -> io::Result<()> {
-        if on {
-            for id in [FLASH_INTENSITY, FLASH_TIMEOUT] {
-                if let Some((_, max)) = self.range(id) {
-                    self.set(id, max)?;
-                }
+    pub fn set_flash(&self, ma: Option<i32>) -> io::Result<()> {
+        if let Some(ma) = ma {
+            if let Some((min, max)) = self.flash_range() {
+                self.set(FLASH_INTENSITY, ma.clamp(min, max))?;
+            }
+            if let Some((_, max)) = self.range(FLASH_TIMEOUT) {
+                self.set(FLASH_TIMEOUT, max)?;
             }
         }
-        self.set(FLASH_LED_MODE, if on { LED_MODE_FLASH } else { 0 })
+        self.set(FLASH_LED_MODE, if ma.is_some() { LED_MODE_FLASH } else { 0 })
     }
 
     /// What was wrong with the last flash; ask after [`Camera::stop`].
