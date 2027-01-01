@@ -61,6 +61,10 @@ pub struct Status {
     pub wifi: Option<Wifi>,
     pub bluetooth: Option<Bluetooth>,
     pub usb: Usb,
+    /// Messages not read yet, if there is a message service
+    pub unread: Option<u32>,
+    /// The modem has no room for new messages
+    pub full: bool,
 }
 
 fn read(path: impl AsRef<Path>) -> Option<String> {
@@ -237,16 +241,40 @@ fn usb() -> Usb {
     found
 }
 
+/// From the service of fbshell-messages: the unread messages, and whether the modem is full
+fn messages() -> (Option<u32>, bool) {
+    let text = fs::read_to_string("/run/fbshell-messages").unwrap_or_default();
+    let get = |key| field(&text, key).and_then(|v| v.parse::<u32>().ok());
+    let full = matches!((get("used"), get("total")), (Some(used), Some(total)) if total > 0 && used >= total);
+    (get("unread"), full)
+}
+
 impl Status {
     pub fn read() -> Status {
-        Status { clock: clock(), battery: battery(), wifi: wifi(), bluetooth: bluetooth(), usb: usb() }
+        let (unread, full) = messages();
+        Status { clock: clock(), battery: battery(), wifi: wifi(), bluetooth: bluetooth(), usb: usb(), unread, full }
     }
 
     pub fn draw(&self, c: &mut Canvas) {
         let w = c.w as i32;
         let font = &FONT_6X12;
         c.fill(0, 0, w, BAR_H as i32, BG);
-        let left = c.text(3, 1, &self.clock, font, FG, None) + 8;
+        let mut left = c.text(3, 1, &self.clock, font, FG, None) + 8;
+        let unread = self.unread.unwrap_or(0);
+        if unread > 0 || self.full {
+            // an envelope; red: the modem is full, so no new ones can come
+            let color = if self.full { LOW } else { FG };
+            c.frame(left, 3, 13, 9, color);
+            for i in 0..6 {
+                c.fill(left + 1 + i, 4 + i * 2 / 3, 1, 1, color);
+                c.fill(left + 11 - i, 4 + i * 2 / 3, 1, 1, color);
+            }
+            left += 15;
+            if unread > 0 {
+                left = c.text(left, 1, &unread.to_string(), font, color, None);
+            }
+            left += 8;
+        }
 
         // from the right edge: battery, USB / modem, Bluetooth, Wi-Fi
         let mut x = w - 3;

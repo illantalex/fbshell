@@ -9,18 +9,18 @@
 
 use crate::device::bluetooth::{self, FromCard};
 use crate::device::mixer::{self, Kind};
+use crate::device::volume::{self, News};
 use crate::ui::{fit, App, Flow, Frame, Rect};
 use std::fs;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const ROUTE: &str = "Playback Route";
 const SOURCE: &str = "Audio Source";
 /// Locked by the player app that plays or is paused, so that no two play at once
-const LOCK: &str = "/run/fbshell-player.lock";
 /// Folders within folders to look into; the limit is for links that lead in a circle
 const DEPTH: u32 = 8;
 
@@ -241,7 +241,8 @@ pub fn run<P: Playback>(
     let mut error = String::new();
     let mut shuffle: Option<Shuffle> = None;
 
-    let lock = fs::File::create(LOCK).ok();
+    // not emptied: another player may be using it
+    let lock = fs::OpenOptions::new().create(true).write(true).truncate(false).open(volume::PLAYER).ok();
     let flock = |how| lock.as_ref().map_or(true, |l| unsafe { libc::flock(l.as_raw_fd(), how) == 0 });
 
     // the connected headphones, whether to play there, and their volume
@@ -249,6 +250,7 @@ pub fn run<P: Playback>(
     let mut wireless = headphones.is_some();
     let mut bt_volume = headphones.as_deref().and_then(bluetooth::volume).unwrap_or(0);
     let bt_max = bluetooth::volume_max();
+    let mut news = News::new();
     let mut looked = Instant::now();
 
     let play = |i: usize,
@@ -266,6 +268,10 @@ pub fn run<P: Playback>(
         if !flock(libc::LOCK_EX | libc::LOCK_NB) {
             *error = "Another player is on: stop it first".into();
             return;
+        }
+        if let Some(l) = &lock {
+            // for the volume keys
+            let _ = l.set_len(0).and_then(|()| l.write_all_at(if bt.is_some() { b"headphones" } else { b"card" }, 0));
         }
         if bt.is_none() || radio || from_card.as_mut().is_some_and(|c| !c.runs()) {
             *from_card = None;
@@ -335,6 +341,11 @@ pub fn run<P: Playback>(
                     wireless = headphones.is_some();
                 }
             }
+        }
+        match news.get() {
+            Some((true, v)) => bt_volume = v,
+            Some((false, v)) => volume = v,
+            None => {}
         }
         let mut bt = headphones.clone().filter(|_| wireless);
         // next track when one ends

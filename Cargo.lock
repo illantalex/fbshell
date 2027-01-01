@@ -54,6 +54,7 @@ name = "fbshell"
 version = "0.1.0"
 dependencies = [
  "embedded-graphics",
+ "fbshell-sdk",
  "libc",
  "vt100",
 ]
@@ -68,6 +69,14 @@ dependencies = [
 
 [[package]]
 name = "fbshell-flashlight"
+version = "0.1.0"
+dependencies = [
+ "fbshell-sdk",
+ "libc",
+]
+
+[[package]]
+name = "fbshell-messages"
 version = "0.1.0"
 dependencies = [
  "fbshell-sdk",

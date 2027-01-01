@@ -11,6 +11,7 @@ pub mod sound;
 pub mod storage;
 pub mod sysfs;
 pub mod timezone;
+pub mod volume;
 pub mod wifi;
 
 pub use sysfs::{Backlight, Led};

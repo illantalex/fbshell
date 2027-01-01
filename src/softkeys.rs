@@ -1,5 +1,5 @@
 //! The row of on-screen keys under the terminal: what a phone keypad lacks (Esc, Tab, Ctrl,
-//! arrows), Sym for the table of special characters, and Home, back to the launcher with the program left running.
+//! arrows), Sym for the table of special characters, the language if there are several, and Home, back to the launcher with the program left running.
 
 use crate::canvas::Canvas;
 use embedded_graphics::mono_font::iso_8859_1::FONT_6X12;
@@ -18,6 +18,8 @@ pub enum SoftKey {
     Tab,
     Ctrl,
     Sym,
+    /// The language: what it is now
+    Language(&'static str),
     Left,
     Up,
     Down,
@@ -45,23 +47,34 @@ pub struct SoftKeys {
     pub ctrl: bool,
     /// the table of special characters is open
     pub sym: bool,
+    /// the label of the language button, if there is one
+    pub language: Option<&'static str>,
 }
 
 impl SoftKeys {
     pub fn new(screen_w: usize, screen_h: usize) -> SoftKeys {
-        SoftKeys { y0: (screen_h - KEYS_H) as i32, w: screen_w as i32, pressed: None, ctrl: false, sym: false }
+        SoftKeys { y0: (screen_h - KEYS_H) as i32, w: screen_w as i32, pressed: None, ctrl: false, sym: false, language: None }
     }
 
     pub fn top(&self) -> i32 {
         self.y0
     }
 
+    fn keys(&self) -> Vec<SoftKey> {
+        let mut v = KEYS.to_vec();
+        if let Some(l) = self.language {
+            v.insert(4, SoftKey::Language(l));
+        }
+        v
+    }
+
     pub fn key_at(&self, x: i32, y: i32) -> Option<SoftKey> {
         if y < self.y0 {
             return None;
         }
-        let i = (x * KEYS.len() as i32 / self.w).clamp(0, KEYS.len() as i32 - 1);
-        Some(KEYS[i as usize])
+        let keys = self.keys();
+        let i = (x * keys.len() as i32 / self.w).clamp(0, keys.len() as i32 - 1);
+        Some(keys[i as usize])
     }
 
     /// Bytes for a key; `app_cursor`: the program asked for application cursor keys.
@@ -74,15 +87,16 @@ impl SoftKeys {
             SoftKey::Up => arrow(b"\x1b[A", b"\x1bOA"),
             SoftKey::Down => arrow(b"\x1b[B", b"\x1bOB"),
             SoftKey::Right => arrow(b"\x1b[C", b"\x1bOC"),
-            SoftKey::Ctrl | SoftKey::Sym | SoftKey::Home => b"",
+            SoftKey::Ctrl | SoftKey::Sym | SoftKey::Language(_) | SoftKey::Home => b"",
         }
     }
 
     pub fn draw(&self, c: &mut Canvas) {
         let font = &FONT_6X12;
         c.fill(0, self.y0, self.w, KEYS_H as i32, BG);
-        let n = KEYS.len() as i32;
-        for (i, &k) in KEYS.iter().enumerate() {
+        let keys = self.keys();
+        let n = keys.len() as i32;
+        for (i, &k) in keys.iter().enumerate() {
             let x0 = i as i32 * self.w / n;
             let x1 = (i as i32 + 1) * self.w / n;
             let bg = if self.pressed == Some(k) {
@@ -100,11 +114,21 @@ impl SoftKeys {
                 SoftKey::Tab => "Tab",
                 SoftKey::Ctrl => "Ctl",
                 SoftKey::Sym => "Sym",
-                SoftKey::Home => "Home",
+                SoftKey::Language(l) => l,
+                SoftKey::Home if w >= 24 => "Home",
                 _ => "",
             };
             if !label.is_empty() {
                 c.text(cx - 3 * label.len() as i32, cy - 6, label, font, FG, None);
+                continue;
+            }
+            if k == SoftKey::Home {
+                // a house: too narrow for the word
+                for d in 0..5 {
+                    c.fill(cx - d, cy - 5 + d, 2 * d + 1, 1, FG);
+                }
+                c.fill(cx - 3, cy, 7, 4, FG);
+                c.fill(cx, cy + 1, 1, 3, bg);
                 continue;
             }
             // arrows: a triangle 7 px across

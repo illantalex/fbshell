@@ -11,6 +11,7 @@ use fbshell_sdk::device::mixer::{self, Kind};
 use fbshell_sdk::device::opus;
 use fbshell_sdk::device::sound::{self, Format, Playing, Recorder, Recording};
 use fbshell_sdk::device::storage;
+use fbshell_sdk::device::volume::News;
 use fbshell_sdk::ui::{fit, App, Flow, Frame, Rect};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -119,6 +120,7 @@ fn main() -> std::io::Result<()> {
     let mut format = if opus::available() { Format::Opus } else { Format::Wav };
     let volume_ctl = mixer::volume(0);
     let mut volume = volume_ctl.as_ref().map_or(0, |c| c.value);
+    let mut news = News::new();
 
     let mut list = scan(&folder);
     let mut items: Vec<(String, String)> = Vec::new();
@@ -287,6 +289,9 @@ fn main() -> std::io::Result<()> {
                         bar(f, Rect::new(18, 12, 21, 1), sec / len.max(0.1), t.accent);
                     }
                     None => f.label(1, 11, &fit(&message, 38), t.fg),
+                }
+                if let Some((false, v)) = news.get() {
+                    volume = v;
                 }
                 if let Some(c) = &volume_ctl {
                     if let Kind::Integer { min, max } = c.kind {

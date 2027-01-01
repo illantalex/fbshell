@@ -16,6 +16,7 @@
 mod canvas;
 mod display;
 mod fb;
+mod keyboard;
 mod launcher;
 mod lockscreen;
 mod picture;
@@ -24,10 +25,12 @@ mod status;
 mod symbols;
 mod term;
 mod touch;
+mod volume;
 
 use canvas::Canvas;
 use display::{Backlight, InputWatch, Owner, PowerKey};
 use fb::Framebuffer;
+use keyboard::Keyboard;
 use launcher::{Action, Launcher};
 use lockscreen::LockScreen;
 use softkeys::{SoftKey, SoftKeys, KEYS_H};
@@ -38,6 +41,7 @@ use std::time::{Duration, Instant};
 use symbols::{Pick, Symbols};
 use term::{Session, CELL_H, CELL_W};
 use touch::{Touch, Touchscreen};
+use volume::VolumeKeys;
 
 const KDSETMODE: libc::c_ulong = 0x4b3a;
 const KD_TEXT: libc::c_int = 0;
@@ -182,6 +186,8 @@ struct App {
     on: bool,
     locked: bool,
     lock: LockScreen,
+    keyboard: Keyboard,
+    volume: VolumeKeys,
 }
 
 impl App {
@@ -239,13 +245,14 @@ impl App {
             self.symbols.open = false;
         }
         let ctrl = std::mem::take(&mut self.keys.ctrl);
+        let typed = if ctrl || self.view.is_none() { Vec::new() } else { self.keyboard.typed(input) };
         let Some(s) = self.session() else {
             if let Some(entry) = self.launcher.input(input) {
                 self.choose(entry);
             }
             return;
         };
-        let mut bytes = if ctrl { softkeys::ctrl(input) } else { input.to_vec() };
+        let mut bytes = if ctrl { softkeys::ctrl(input) } else { typed };
         if s.app_cursor() {
             bytes = softkeys::app_cursor_keys(&bytes);
         }
@@ -253,11 +260,18 @@ impl App {
         s.send(&bytes);
     }
 
+    fn switch_language(&mut self) {
+        self.symbols.open = false;
+        self.keyboard.switch();
+    }
+
     fn soft_key(&mut self, key: SoftKey) {
+        self.keyboard.help = false;
         match key {
             SoftKey::Home => self.view = None,
             SoftKey::Ctrl => self.keys.ctrl = !self.keys.ctrl,
             SoftKey::Sym => self.symbols.toggle(),
+            SoftKey::Language(_) => self.switch_language(),
             _ => {
                 if let Some(s) = self.session() {
                     let bytes = SoftKeys::bytes(key, s.app_cursor());
@@ -269,6 +283,12 @@ impl App {
     }
 
     fn touch(&mut self, t: Touch) {
+        if matches!(t, Touch::Down(..)) && self.keyboard.help && self.keys.key_at(0, t.y()).is_none() {
+            // a tap closes the picture of the keys, and does nothing else
+            self.keyboard.help = false;
+            self.grab = None;
+            return;
+        }
         let (x, y) = match t {
             Touch::Down(x, y) | Touch::Move(x, y) | Touch::Up(x, y) => (x, y),
         };
@@ -386,11 +406,13 @@ impl App {
     fn draw(&mut self, bar_only: bool) {
         if self.locked {
             self.lock.draw(&mut self.canvas, &self.status);
+            self.volume.draw(&mut self.canvas);
             let h = self.canvas.h;
             self.fb.present(&self.canvas, 0, h);
             return;
         }
         self.status.draw(&mut self.canvas);
+        self.volume.draw(&mut self.canvas);
         if bar_only {
             self.fb.present(&self.canvas, 0, BAR_H);
             return;
@@ -404,7 +426,11 @@ impl App {
                 if self.symbols.open {
                     self.symbols.draw(&mut self.canvas);
                 }
+                if self.keyboard.help {
+                    self.keyboard.draw(&mut self.canvas, top);
+                }
                 self.keys.sym = self.symbols.open;
+                self.keys.language = self.keyboard.label();
                 self.keys.draw(&mut self.canvas);
             }
             None => {
@@ -460,6 +486,11 @@ fn main() -> io::Result<()> {
         unsafe { libc::signal(sig, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t) };
     }
 
+    // without a locale, shells would delete half a letter of most languages; before any thread
+    if ["LC_ALL", "LC_CTYPE", "LANG"].iter().all(|v| std::env::var_os(v).is_none_or(|v| v.is_empty())) {
+        std::env::set_var("LC_CTYPE", "C.UTF-8");
+    }
+
     let (w, h) = (fb.width, fb.height);
     let keys = SoftKeys::new(w, h);
     let mut app = App {
@@ -479,6 +510,8 @@ fn main() -> io::Result<()> {
         on: true,
         locked: false,
         lock: LockScreen::default(),
+        keyboard: Keyboard::load(),
+        volume: VolumeKeys::start()?,
     };
     let console = Console::take();
     let vt = our_vt();
@@ -517,7 +550,7 @@ fn main() -> io::Result<()> {
             if app.on && dirty {
                 wake = wake.min(last_frame + FRAME_MIN);
             }
-            if let Some(t) = off_at {
+            for t in [off_at, app.volume.until()].into_iter().flatten() {
                 wake = wake.min(t);
             }
             wake.saturating_duration_since(Instant::now()).as_millis() as i32
@@ -526,12 +559,13 @@ fn main() -> io::Result<()> {
         };
 
         // stdin, the touchscreen, the power key, new input devices (-1: ignored by poll), the
-        // programs
+        // thread for the volume, the programs
         let mut fds = vec![
             libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: touch.as_ref().map_or(-1, Touchscreen::fd), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: power.as_ref().map_or(-1, PowerKey::fd), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: watch.as_ref().map_or(-1, InputWatch::fd), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: app.volume.fd(), events: libc::POLLIN, revents: 0 },
         ];
         for r in &app.running {
             fds.push(libc::pollfd { fd: r.session.fd(), events: libc::POLLIN, revents: 0 });
@@ -539,6 +573,14 @@ fn main() -> io::Result<()> {
         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if n < 0 {
             continue; // EINTR (a signal)
+        }
+
+        let new_volume = fds[4].revents != 0;
+        if new_volume {
+            app.volume.changed();
+        }
+        if (new_volume | app.volume.expire()) && app.on && !dirty {
+            app.draw(true);
         }
 
         if fds[3].revents != 0 {
@@ -564,13 +606,13 @@ fn main() -> io::Result<()> {
             }
         }
 
-        let ready: Vec<bool> = fds[4..].iter().map(|f| f.revents != 0).collect();
+        let ready: Vec<bool> = fds[5..].iter().map(|f| f.revents != 0).collect();
         if ready.iter().any(|&r| r) {
             let before = app.running.len();
             app.pump(&ready);
             // only output on screen (or a program gone) needs a redraw
             dirty |= app.running.len() != before;
-            let covered = app.symbols_open();
+            let covered = app.symbols_open() || app.keyboard.help;
             if let Some(s) = app.session() {
                 dirty |= std::mem::take(&mut s.changed);
                 if s.picture.as_ref().is_some_and(picture::Picture::waiting) {
@@ -605,6 +647,24 @@ fn main() -> io::Result<()> {
                 let mut more = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
                 if !incomplete_escape(&input) || unsafe { libc::poll(&mut more, 1, 50) } <= 0 {
                     break;
+                }
+            }
+            // also in the dark and on the lock screen, and without waking the display
+            let (rest, steps) = volume::take(&input);
+            input = rest;
+            if steps != 0 {
+                app.volume.change(steps);
+                last_input = Instant::now();
+            }
+            if app.on && !app.locked && !input.is_empty() {
+                app.keyboard.help = false;
+            }
+            while let Some(i) = input.windows(keyboard::NEXT.len()).position(|w| w == keyboard::NEXT) {
+                input.drain(i..i + keyboard::NEXT.len());
+                if app.on && !app.locked {
+                    app.switch_language();
+                    last_input = Instant::now();
+                    dirty = true;
                 }
             }
             if !app.on || app.locked || app.view.is_none() {

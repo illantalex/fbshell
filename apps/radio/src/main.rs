@@ -6,10 +6,11 @@
 //! Symbian's FM radio playing), it is switched to FM while the app runs; without one the
 //! tuner's audio needs its own path to the speaker or headphones.
 
-use fbshell_sdk::device::mixer::{self, Kind};
+use fbshell_sdk::device::mixer::{self, Control, Kind};
 use fbshell_sdk::device::radio::Radio;
 use fbshell_sdk::device::opus;
 use fbshell_sdk::device::sound::{self, Format, Recorder, Recording};
+use fbshell_sdk::device::volume::News;
 use fbshell_sdk::ui::{fit, App, Flow, Frame, Rect};
 use std::fs;
 use std::time::Duration;
@@ -53,7 +54,13 @@ fn main() -> std::io::Result<()> {
             on_air = mixer::set(0, SOURCE, "FM").is_ok();
         }
     }
-    let mut volume: i64 = 15;
+    // the card's where the radio goes through the card, as the volume keys set that one
+    let card = mixer::volume(0).filter(|_| has_source);
+    let (mut volume, low, high) = match &card {
+        Some(Control { kind: Kind::Integer { min, max }, value, .. }) => (*value, *min, *max),
+        _ => (15, 0, 15),
+    };
+    let mut news = News::new();
     let mut route = mixer::find(0, ROUTE);
     let mut seeking: Option<bool> = None;
     let mut freq = radio.as_ref().ok().and_then(|r| r.frequency().ok()).unwrap_or(0.0);
@@ -135,9 +142,15 @@ fn main() -> std::io::Result<()> {
             let _ = fs::create_dir_all(config().rsplit_once('/').unwrap().0);
             let _ = fs::write(config(), format!("{freq:.2}\n"));
         }
+        if let (Some(_), Some((false, v))) = (&card, news.get()) {
+            volume = v;
+        }
         f.label(2, 17, "Volume", t.dim);
-        if f.slider(Rect::new(9, 17, 29, 1), &mut volume, 0, 15) {
-            let _ = r.set_volume(volume as i32);
+        if f.slider(Rect::new(9, 17, 29, 1), &mut volume, low, high) {
+            let _ = match &card {
+                Some(c) => mixer::set(0, &c.name, &volume.to_string()),
+                None => r.set_volume(volume as i32),
+            };
         }
         // output: the card's route control (Speaker / Headphones on the P1i)
         if let Some(rc) = &mut route {

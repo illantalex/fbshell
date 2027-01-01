@@ -7,11 +7,12 @@ license = "MIT"
 
 [dependencies]
 embedded-graphics = "0.8"
+fbshell-sdk = { path = "sdk" }
 libc = "0.2"
 vt100 = "0.15"
 
 [workspace]
-members = ["sdk", "apps/flashlight", "apps/radio", "apps/music", "apps/tracker", "apps/settings", "apps/power", "apps/recorder", "apps/camera"]
+members = ["sdk", "apps/flashlight", "apps/radio", "apps/music", "apps/tracker", "apps/settings", "apps/power", "apps/recorder", "apps/camera", "apps/messages"]
 
 [profile.release]
 opt-level = 3

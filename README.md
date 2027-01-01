@@ -13,6 +13,13 @@ Ericsson P1i ([se_p1i_linux](https://github.com/illantalex/se_p1i_linux)) but no
   and Home. Sym opens a table of special characters: a tap types one, or the arrow keys /
   jog dial and Enter do. Dragging scrolls back through the output (500 lines); a key returns
   to the bottom.
+- **Languages** for a keypad with Latin letters: with `/etc/fbshell/keyboard.conf`
+  (`examples/keyboard-p1i.conf`), a button next to Sym and Shift + Space change between English,
+  German, Ukrainian and Russian. A letter key held down gives its further letters (ä, ї, ...);
+  a picture of the keys is shown after a change, until the next key or tap.
+- **Volume** from everywhere: Alt + Up / Down, on the P1i Alt + the jog dial, sets the connected
+  Bluetooth headphones' volume, or the sound card's; also on the lock screen and with the
+  display off. The status bar shows it for a moment.
 - **Several programs**: a tap on the status bar (or Home) goes back to the launcher and
   leaves the program running, marked with a green dot; choosing its entry again resumes it.
   When a program exits, its entry starts it afresh.
@@ -36,6 +43,7 @@ Built with the SDK below, in `apps/`:
 | `fbshell-radio` | FM tuner (`/dev/radio0`, V4L2): seek, fine tuning, signal, stereo, volume; remembers the station; records what is playing, in 48 kHz stereo (43 MB an hour as Opus), next to the sound recorder's files. Switches the card's `Audio Source` control to FM where there is one (the P1i after a handover with Symbian's FM radio playing) |
 | `fbshell-recorder` | Records the microphone (`arecord`) into Opus files, or WAV files if chosen or without `libopus0`, in the card's `Recordings` folder or `~/Recordings`: time, level, the room left; plays (`aplay`), renames and deletes them; offers the sample rates the sound card has (of 8, 16 and 48 kHz). An hour takes 7, 15 or 29 MB as Opus, 58, 115 or 346 MB as WAV. `/etc/fbshell/recorder.conf` can name commands that switch the microphone on and off (`examples/recorder-p1i.conf`) |
 | `fbshell-camera` | Viewfinder and photos (V4L2 cameras that give NV12, and JPEG or not; a button changes between several): autofocus, zoom, brightness, white balance, flash as strong as the distance needs, with its LED as a steady light for focusing and for things close by (not with a battery at 20% or less), the photo sizes the camera has, tall or wide photos (noted in the file, as the P1i cannot tell how it is held); shows and deletes the photos, which go into the card's `Photos` folder or `~/Photos`. Enter or the camera key takes a photo, the camera key half pressed or a tap on the viewfinder focuses. The camera is off while the app is not on the display |
+| `fbshell-messages` | SMS through a cellular modem with AT commands (tested with a SIMCom A7670E on USB): conversations, sending, names for numbers, deleting. `fbshell-messages service`, started at boot, does the work, so messages come while the app is closed: it copies them from the modem to `/var/lib/fbshell/messages`, sends, and vibrates where there is a `vibrator` LED. It deletes in the modem only what is stored on the phone, and only when told to ("Free the modem's memory", or "New ones: only on the phone"), and never sends a message twice by itself. The modem's AT port is found by itself; `port = /dev/ttyUSB1` in `/etc/fbshell/messages.conf` names another one |
 | `fbshell-flashlight` | The torch / flash LED on and off, with its brightness; off when closed |
 | `fbshell-settings` | Display and keypad light, sound volume, output and equalizer, Wi-Fi (on/off, networks, password, DHCP, power save), Bluetooth headphones and speakers (on/off, volume, search, pair, connect, forget; only with `/etc/fbshell/bluetooth.conf`, `examples/bluetooth-p1i.conf`), time zone, about the phone |
 
@@ -93,6 +101,9 @@ draws no text over it, and draws everything itself on `/dev/fb0` (16, 24 or 32 b
 pixel). Keys are read from the console, so anything that types into it works: a keyboard, or
 a daemon that maps a phone keypad (on the P1i, `p1ikbd`). A camera key is typed as F11 (half
 pressed) and F12; it goes only to the program on screen and does not wake the display.
+Such a daemon can look at `/run/fbshell-keys`, which is there while fbshell runs: the
+language, and `hold` if held letters should be typed as F13 (`src/keyboard.rs`), not repeated.
+Shift + Space is `ESC [ 32 ; 2 u`, Alt + Up and Down `ESC [ 1 ; 3 A` and `B`, as xterm has them.
 Touches come from the first evdev device with absolute X/Y and `BTN_TOUCH`, its reported
 range mapped to the screen, and only count while fbshell's console is in front. Terminal
 output goes through the [vt100](https://crates.io/crates/vt100) parser; arrow keys are sent
@@ -105,6 +116,7 @@ Where the status comes from:
 | Clock | local time (`/etc/localtime`) |
 | Battery | `/sys/class/power_supply/*` (type `Battery`); on the P1i `/run/p1i-battery` from `p1ibat` |
 | Wi-Fi | a network interface with `phy80211`; name and signal from wpa_supplicant's control socket |
+| Envelope | `/run/fbshell-messages` from `fbshell-messages service`: the number of unread messages; red while the modem's message memory is full, as no new ones can come then |
 | USB / LTE | `LTE` for an interface bound to a modem driver (`rndis_host`, `cdc_ether`, `cdc_ncm`, `cdc_mbim`, `qmi_wwan`), `USB` for `usb*` (a USB network to a PC); grey while down |
 
 ## Building

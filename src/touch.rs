@@ -67,6 +67,13 @@ pub enum Touch {
     Up(i32, i32),
 }
 
+impl Touch {
+    pub fn y(self) -> i32 {
+        let (Touch::Down(_, y) | Touch::Move(_, y) | Touch::Up(_, y)) = self;
+        y
+    }
+}
+
 pub struct Touchscreen {
     file: File,
     range: [(i32, i32); 2],
