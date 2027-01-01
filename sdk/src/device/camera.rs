@@ -1,5 +1,5 @@
-//! Cameras through V4L2 (/dev/videoN) that give a viewfinder in NV12 and photos as whole JPEG
-//! files. The camera has power only while it streams.
+//! Cameras through V4L2 (/dev/videoN) that give a viewfinder in NV12, and photos as whole JPEG
+//! files or only as such frames. The camera has power only while it streams.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -190,25 +190,32 @@ pub struct Camera {
     streaming: bool,
     /// the viewfinder's largest size up to 320x240
     pub viewfinder: (usize, usize),
-    /// largest first
+    /// it gives photos as JPEG files; otherwise a photo is a frame of the viewfinder
+    pub jpeg: bool,
+    /// sizes of photos, largest first
     pub photos: Vec<(usize, usize)>,
 }
 
 impl Camera {
-    /// The first camera with a viewfinder and photos.
-    pub fn find() -> io::Result<Camera> {
+    /// The cameras with a viewfinder, those that make JPEG files first. Never empty.
+    pub fn all() -> io::Result<Vec<Camera>> {
         let mut paths: Vec<PathBuf> = std::fs::read_dir("/dev")?
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().starts_with("video"))
             .map(|e| e.path())
             .collect();
         paths.sort();
-        paths.iter().find_map(|p| Camera::open(p).ok()).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no camera found"))
+        let mut cameras: Vec<Camera> = paths.iter().filter_map(|p| Camera::open(p).ok()).collect();
+        cameras.sort_by_key(|c| !c.jpeg);
+        if cameras.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no camera found"));
+        }
+        Ok(cameras)
     }
 
     fn open(path: &PathBuf) -> io::Result<Camera> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
-        let mut c = Camera { file, maps: Vec::new(), streaming: false, viewfinder: (0, 0), photos: Vec::new() };
+        let mut c = Camera { file, maps: Vec::new(), streaming: false, viewfinder: (0, 0), jpeg: false, photos: Vec::new() };
         let mut cap: Capability = zeroed();
         c.ioctl(ioc::<Capability>(R, 0), &mut cap)?;
         let unsupported = || io::Error::from(io::ErrorKind::Unsupported);
@@ -221,15 +228,16 @@ impl Camera {
                 c.ioctl(ioc::<FmtDesc>(WR, 2), &mut f).ok().map(|()| f.pixelformat)
             })
             .collect();
-        if !formats.contains(&NV12) || !formats.contains(&JPEG) {
+        if !formats.contains(&NV12) {
             return Err(unsupported());
         }
-        c.photos = c.sizes(JPEG);
-        c.photos.sort_by_key(|(w, h)| std::cmp::Reverse(w * h));
         let small = c.sizes(NV12).into_iter().filter(|&(w, h)| w <= 320 && h <= 240);
         c.viewfinder = small.max_by_key(|(w, h)| w * h).ok_or_else(unsupported)?;
-        if c.photos.is_empty() {
-            return Err(unsupported());
+        c.photos = if formats.contains(&JPEG) { c.sizes(JPEG) } else { Vec::new() };
+        c.photos.sort_by_key(|(w, h)| std::cmp::Reverse(w * h));
+        c.jpeg = !c.photos.is_empty();
+        if !c.jpeg {
+            c.photos.push(c.viewfinder);
         }
         Ok(c)
     }

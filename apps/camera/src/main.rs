@@ -1,6 +1,6 @@
 //! Camera: a viewfinder, photos as JPEG files in the card's `Photos` folder (or `~/Photos`),
 //! and a look at them. Enter or the camera key takes a photo, the camera key half pressed only
-//! focuses. The camera is off while the app is not on the display.
+//! focuses, and so does a tap on the viewfinder. The camera is off while the app is not on the display.
 
 mod light;
 mod worker;
@@ -8,7 +8,8 @@ mod worker;
 use fbshell_sdk::device::camera::{Camera, BRIGHTNESS, WHITE_BALANCE, ZOOM};
 use fbshell_sdk::device::storage;
 use fbshell_sdk::picture::Picture;
-use fbshell_sdk::ui::{fit, App, Event, Flow, Frame, Key, Rect};
+use fbshell_sdk::ui::{fit, App, Event, Flow, Frame, Key, Rect, TouchKind};
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
@@ -51,6 +52,62 @@ fn room(folder: &Path, size: (usize, usize)) -> String {
     storage::free(folder).map_or(String::new(), |b| format!("room for {}", b / (size.0 * size.1 / 6) as u64))
 }
 
+/// What a camera can do, and how it is set.
+struct Side {
+    jpeg: bool,
+    focus: bool,
+    flash: bool,
+    sizes: Vec<(usize, usize)>,
+    whites: Vec<(i32, &'static str)>,
+    zoom_range: i32,
+    bright_range: Option<(i32, i32)>,
+    size: usize,
+    white: usize,
+    zoom: i64,
+    bright: i64,
+}
+
+impl Side {
+    /// Also ends the settings of whoever used the camera before.
+    fn new(c: &Camera) -> Side {
+        let s = Side {
+            jpeg: c.jpeg,
+            focus: c.can_focus(),
+            flash: c.has_flash(),
+            sizes: c.photos.clone(),
+            whites: c.white_balances(),
+            zoom_range: c.range(ZOOM).map_or(0, |(_, max)| max),
+            bright_range: c.range(BRIGHTNESS),
+            size: 0,
+            white: 0,
+            zoom: 0,
+            bright: 0,
+        };
+        for (id, there) in [(ZOOM, s.zoom_range > 0), (BRIGHTNESS, s.bright_range.is_some())] {
+            if there {
+                let _ = c.set(id, 0);
+            }
+        }
+        if let Some((v, _)) = s.whites.first() {
+            let _ = c.set(WHITE_BALANCE, *v);
+        }
+        s
+    }
+
+    fn photo(&self) -> (usize, usize) {
+        self.sizes[self.size]
+    }
+
+    fn zoom_max(&self) -> i64 {
+        zoom_steps(&self.sizes, self.photo(), self.zoom_range) as i64
+    }
+
+    /// Quarter turns clockwise that bring a photo upright.
+    fn turns(&self, tall: bool) -> u8 {
+        (if self.jpeg { SIDEWAYS && tall } else { !tall }) as u8
+    }
+}
+
 enum Page {
     Viewfinder,
     Photos,
@@ -59,8 +116,8 @@ enum Page {
 
 fn main() -> std::io::Result<()> {
     let folder = storage::folder("Photos");
-    let camera = match Camera::find() {
-        Ok(c) => c,
+    let mut cameras = match Camera::all() {
+        Ok(c) => VecDeque::from(c),
         Err(e) => {
             return App::new()?.run(|f: &mut Frame| {
                 f.header("Camera");
@@ -70,33 +127,19 @@ fn main() -> std::io::Result<()> {
             })
         }
     };
-    let sizes = camera.photos.clone();
-    let whites = camera.white_balances();
-    let zoom_range = camera.range(ZOOM).map_or(0, |(_, max)| max);
-    let bright_range = camera.range(BRIGHTNESS);
-    let has_flash = camera.has_flash();
-    let mut size = 0;
-    let mut white = 0;
+    let mut sides: Vec<Side> = cameras.iter().map(Side::new).collect();
+    let mut side = 0;
     // how the phone is held for the photos; it cannot tell
     let mut tall = true;
     let mut flash = false;
-    let mut zoom = 0i64;
-    let mut bright = 0i64;
 
     let mut app = App::new()?;
     let state = Arc::new(Mutex::new(State::default()));
     let (tx, rx) = channel();
-    // the settings of whoever used the camera before
-    for (id, there) in [(ZOOM, zoom_range > 0), (BRIGHTNESS, bright_range.is_some())] {
-        if there {
-            let _ = tx.send(Msg::Set(id, 0));
-        }
-    }
-    if let Some((v, _)) = whites.first() {
-        let _ = tx.send(Msg::Set(WHITE_BALANCE, *v));
-    }
+    let Some(camera) = cameras.pop_front() else { return Ok(()) };
     let worker = Worker {
         camera,
+        others: cameras,
         picture: Picture::new()?,
         state: state.clone(),
         waker: app.waker()?,
@@ -109,7 +152,7 @@ fn main() -> std::io::Result<()> {
     let thread = std::thread::spawn(move || worker.run(rx));
 
     let mut photos = scan(&folder);
-    let mut free = room(&folder, sizes[size]);
+    let mut free = room(&folder, sides[side].photo());
     let mut saved = 0;
     let mut page = Page::Viewfinder;
     let mut sel = 0;
@@ -127,7 +170,7 @@ fn main() -> std::io::Result<()> {
             if s.saved != saved {
                 saved = s.saved;
                 photos = scan(&folder);
-                free = room(&folder, sizes[size]);
+                free = room(&folder, sides[side].photo());
             }
             (s.busy, s.message.clone(), s.failed.clone())
         };
@@ -151,8 +194,10 @@ fn main() -> std::io::Result<()> {
                 }
                 // behind the picture, for as long as there is none
                 f.label_centered(FINDER_CELLS, busy.unwrap_or("(only in fbshell)"), t.dim);
+                let (cameras, c) = (sides.len(), &mut sides[side]);
                 let (mut focus, mut photo) = match f.event {
                     Event::Key(Key::F(11)) => (true, false),
+                    Event::Touch(TouchKind::Up, x, y) if FINDER_CELLS.contains(x, y) => (true, false),
                     Event::Key(Key::F(12)) => (false, true),
                     _ => (false, false),
                 };
@@ -160,13 +205,17 @@ fn main() -> std::io::Result<()> {
                 let mut rows = (1..).step_by(3);
                 let mut button = || Rect::new(31, rows.next().unwrap_or(0), 9, 2);
                 photo |= f.button(button(), "Photo");
-                focus |= f.button(button(), "Focus");
-                if photo {
-                    send(Msg::Photo(Shot { size: sizes[size], turns: (SIDEWAYS && tall) as u8, flash }));
-                } else if focus {
-                    send(Msg::Focus(flash));
+                // no place for both; a tap on the picture focuses too
+                let switch = cameras > 1 && f.button(button(), if c.jpeg { "Main cam" } else { "Front cam" });
+                if cameras == 1 && c.focus {
+                    focus |= f.button(button(), "Focus");
                 }
-                if has_flash && f.toggle(button(), if flash { "Flash on" } else { "Flash off" }, flash) {
+                if photo {
+                    send(Msg::Photo(Shot { size: c.photo(), turns: c.turns(tall), tall, flash: flash && c.flash }));
+                } else if focus && c.focus {
+                    send(Msg::Focus(flash && c.flash));
+                }
+                if c.flash && f.toggle(button(), if flash { "Flash on" } else { "Flash off" }, flash) {
                     let refused = if flash { None } else { no_flash() };
                     flash = !flash && refused.is_none();
                     state.lock().unwrap().message = refused.map_or(String::new(), |why| format!("No flash: {why}"));
@@ -177,41 +226,45 @@ fn main() -> std::io::Result<()> {
                 if f.button(button(), if tall { "Tall" } else { "Wide" }) {
                     tall = !tall;
                 }
-                if f.button(button(), &format!("{}x{}", sizes[size].0, sizes[size].1)) {
-                    size = (size + 1) % sizes.len();
-                    free = room(&folder, sizes[size]);
-                    let max = zoom_steps(&sizes, sizes[size], zoom_range) as i64;
-                    if zoom > max {
-                        zoom = max;
-                        send(Msg::Set(ZOOM, zoom as i32));
+                if f.button(button(), &format!("{}x{}", c.photo().0, c.photo().1)) && c.sizes.len() > 1 {
+                    c.size = (c.size + 1) % c.sizes.len();
+                    free = room(&folder, c.photo());
+                    if c.zoom > c.zoom_max() {
+                        c.zoom = c.zoom_max();
+                        send(Msg::Set(ZOOM, c.zoom as i32));
                     }
                 }
-                if let Some((_, name)) = whites.get(white) {
-                    if f.button(button(), if white == 0 { "WB Auto" } else { name }) {
-                        white = (white + 1) % whites.len();
-                        send(Msg::Set(WHITE_BALANCE, whites[white].0));
+                if let Some((_, name)) = c.whites.get(c.white) {
+                    if f.button(button(), if c.white == 0 { "WB Auto" } else { name }) {
+                        c.white = (c.white + 1) % c.whites.len();
+                        send(Msg::Set(WHITE_BALANCE, c.whites[c.white].0));
                     }
                 }
 
-                let max = zoom_steps(&sizes, sizes[size], zoom_range) as i64;
-                if zoom_range > 0 {
+                if c.zoom_range > 0 {
+                    let max = c.zoom_max();
                     if max == 0 {
-                        f.label(1, 21, &format!("No zoom at {}", megapixels(sizes[size])), t.dim);
+                        f.label(1, 21, &format!("No zoom at {}", megapixels(c.photo())), t.dim);
                     } else {
                         f.label(1, 21, "Zoom", t.dim);
-                        if f.slider(Rect::new(6, 21, 13, 1), &mut zoom, 0, max) {
-                            send(Msg::Set(ZOOM, zoom as i32));
+                        if f.slider(Rect::new(6, 21, 13, 1), &mut c.zoom, 0, max) {
+                            send(Msg::Set(ZOOM, c.zoom as i32));
                         }
                     }
                 }
-                if let Some((min, max)) = bright_range {
+                if let Some((min, max)) = c.bright_range {
                     f.label(20, 21, "Bright", t.dim);
-                    if f.slider(Rect::new(27, 21, 13, 1), &mut bright, min as i64, max as i64) {
-                        send(Msg::Set(BRIGHTNESS, bright as i32));
+                    if f.slider(Rect::new(27, 21, 13, 1), &mut c.bright, min as i64, max as i64) {
+                        send(Msg::Set(BRIGHTNESS, c.bright as i32));
                     }
                 }
                 let hold = if tall { "phone upright" } else { "camera key on top" };
                 status(f, 22, &format!("{free}, {hold}"));
+                if switch {
+                    side = (side + 1) % cameras;
+                    free = room(&folder, sides[side].photo());
+                    send(Msg::Switch);
+                }
             }
             Page::Photos => {
                 let count = photos.len();
@@ -258,7 +311,7 @@ fn main() -> std::io::Result<()> {
                 if f.button(b[1], "Delete") {
                     let result = fs::remove_file(&photos[sel]);
                     photos = scan(&folder);
-                    free = room(&folder, sizes[size]);
+                    free = room(&folder, sides[side].photo());
                     sel = sel.min(photos.len().saturating_sub(1));
                     next = Some(Page::Photos);
                     if let Err(e) = result {

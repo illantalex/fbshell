@@ -9,6 +9,7 @@ use fbshell_sdk::device::sound::stamp;
 use fbshell_sdk::image::{self, Image, Scaler};
 use fbshell_sdk::picture::Picture;
 use fbshell_sdk::ui::Waker;
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -45,9 +46,15 @@ fn no_flash_at(battery: Option<u8>) -> Option<String> {
     }
 }
 
-/// The P1i's camera sits sideways: its picture is upright while the phone lies on its left
-/// side, the camera key on top. On the display it is always turned clockwise.
+/// The P1i's main camera sits sideways: its picture is upright while the phone lies on its left
+/// side, the camera key on top. On the display it is always turned clockwise. The camera on
+/// the display's side, without JPEG files, is upright with the phone.
 pub const SIDEWAYS: bool = true;
+
+/// Frames until the exposure is right, for a camera that does not wait for that by itself
+const NEW_CAMERA: u32 = 24;
+/// For photos that the app makes out of a frame
+const QUALITY: u32 = 95;
 
 pub enum Msg {
     /// from fbshell: this picture is on the display
@@ -56,6 +63,8 @@ pub enum Msg {
     Focus(bool),
     Photo(Shot),
     Set(u32, i32),
+    /// to the next camera
+    Switch,
     /// show a photo instead of the viewfinder
     View(PathBuf),
     /// neither: there is no photo
@@ -69,6 +78,8 @@ pub struct Shot {
     pub size: (usize, usize),
     /// upright after this many quarter turns clockwise
     pub turns: u8,
+    /// the phone is upright, not on its left side
+    pub tall: bool,
     pub flash: bool,
 }
 
@@ -85,6 +96,8 @@ pub struct State {
 
 pub struct Worker {
     pub camera: Camera,
+    /// the ones not in use, in the order of their turns
+    pub others: VecDeque<Camera>,
     pub picture: Picture,
     pub state: Arc<Mutex<State>>,
     pub waker: Waker,
@@ -170,7 +183,7 @@ impl Worker {
 
     pub fn run(mut self, rx: Receiver<Msg>) {
         let mut s = Status::default();
-        let scaler = Scaler::new(self.camera.viewfinder, self.size, SIDEWAYS);
+        let mut scaler = self.scaler();
         let (mut frame, mut image) = (Vec::new(), Image::default());
         loop {
             match self.next(&rx, &s) {
@@ -180,6 +193,10 @@ impl Worker {
                         s.unanswered = None;
                         s.hidden = false;
                     }
+                }
+                Next::Msg(Msg::Switch) => {
+                    self.switch(&mut s);
+                    scaler = self.scaler();
                 }
                 Next::Msg(m) => {
                     s.review = None;
@@ -199,6 +216,34 @@ impl Worker {
                 }
             }
         }
+    }
+
+    fn sideways(&self) -> bool {
+        SIDEWAYS && self.camera.jpeg
+    }
+
+    /// For the viewfinder: a camera on the display's side is like a mirror.
+    fn scaler(&self) -> Scaler {
+        let (from, to) = (self.camera.viewfinder, self.size);
+        if self.camera.jpeg {
+            Scaler::new(from, to, self.sideways())
+        } else {
+            Scaler::mirrored(from, (to.0, (to.0 * from.1 / from.0).min(to.1)))
+        }
+    }
+
+    fn switch(&mut self, s: &mut Status) {
+        self.light.off();
+        self.camera.stop();
+        for (id, value) in s.settings.drain(..) {
+            let _ = self.camera.set(id, value);
+        }
+        if let Some(next) = self.others.pop_front() {
+            self.others.push_back(std::mem::replace(&mut self.camera, next));
+        }
+        // the answer to the last picture may still come
+        *s = Status { unanswered: s.unanswered, ..Status::default() };
+        self.tell(|t| *t = State { saved: t.saved, ..State::default() });
     }
 
     fn handle(&mut self, m: Msg, s: &mut Status) {
@@ -331,14 +376,18 @@ impl Worker {
         for (id, value) in s.settings.drain(..) {
             let _ = self.camera.set(id, value);
         }
+        let ready = self.camera.jpeg || self.camera.streaming();
         match s.photo {
-            Some(shot) if !s.focuses() && s.settle == 0 => return self.photo(s, shot),
+            Some(shot) if ready && !s.focuses() && s.settle == 0 => return self.photo(s, shot),
             _ => s.settle = s.settle.saturating_sub(1),
         }
         if !self.camera.streaming() {
             self.tell(|t| t.busy = Some("Starting"));
             s.centre = None;
             self.camera.start(NV12, self.camera.viewfinder, 3)?;
+            if !self.camera.jpeg {
+                s.settle = NEW_CAMERA;
+            }
             self.tell(|t| t.busy = None);
         }
         match self.camera.frame(Duration::from_secs(3), frame) {
@@ -371,7 +420,7 @@ impl Worker {
             }
         }
         if scaler.nv12(frame, image) {
-            let color = match (s.focuses(), s.focused) {
+            let color = match (s.focuses(), s.focused.filter(|_| self.camera.can_focus())) {
                 (true, _) => Some(0xf0d040),
                 (_, Some((Focus::Sharp, t))) if t.elapsed() < FOCUS_HOLDS => Some(0x58c46a),
                 (_, Some((Focus::Failed, t))) if t.elapsed() < FOCUS_HOLDS => Some(0xe05050),
@@ -380,7 +429,15 @@ impl Worker {
             if let Some(c) = color {
                 corners(image, c);
             }
-            self.show(s, image)?;
+            if image.h < self.size.1 {
+                // in the middle of black
+                let above = (self.size.1 - image.h) / 2 * image.w;
+                let mut px = vec![0; self.size.0 * self.size.1];
+                px[above..above + image.px.len()].copy_from_slice(&image.px);
+                self.show(s, &Image { w: image.w, h: self.size.1, px })?;
+            } else {
+                self.show(s, image)?;
+            }
         }
         Ok(())
     }
@@ -403,15 +460,21 @@ impl Worker {
         if self.camera.set_flash(flash).is_err() && flash.is_some() {
             dark = Some("it does not work".into());
         }
-        let started = self.camera.start(JPEG, shot.size, 1);
-        if started.is_err() && flash.is_some() {
-            let _ = self.camera.set_flash(None);
+        if self.camera.jpeg {
+            let started = self.camera.start(JPEG, shot.size, 1);
+            if started.is_err() && flash.is_some() {
+                let _ = self.camera.set_flash(None);
+            }
+            started?;
         }
-        started?;
         let mut data = Vec::new();
         // focusing in the dark takes the camera's own way a few seconds; one frame may be damaged
         let taken = (0..3).any(|_| matches!(self.camera.frame(Duration::from_secs(8), &mut data), Ok(true)));
-        self.camera.stop();
+        if self.camera.jpeg {
+            self.camera.stop();
+        } else {
+            data = image::nv12_jpeg(&data, shot.size, QUALITY).unwrap_or_default();
+        }
         self.light.off();
         if flash.is_some() {
             // also what the camera does for other programs
@@ -444,8 +507,9 @@ impl Worker {
             Err(e) => format!("Not saved: {e}"),
         };
         if let Some(i) = image::jpeg(&data, enough(self.size.1)) {
-            // as in the viewfinder
-            self.show(s, &i.fitted(self.size.0, self.size.1, SIDEWAYS as u8))?;
+            // upright for who holds the phone like that
+            let turns = shot.turns + !shot.tall as u8;
+            self.show(s, &i.fitted(self.size.0, self.size.1, turns))?;
             s.review = Some(Instant::now() + REVIEW);
         }
         self.tell(|t| (t.busy, t.message) = (None, message));

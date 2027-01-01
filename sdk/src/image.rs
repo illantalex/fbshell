@@ -1,5 +1,5 @@
 //! Pictures for the display: camera frames (NV12) scaled to it, and a small version of a JPEG
-//! photo. A photo is decoded at 1/8, 1/4 or 1/2 of its size straight from the file's
+//! photo; and JPEG files from frames of cameras that make none. A photo is decoded at 1/8, 1/4 or 1/2 of its size straight from the file's
 //! frequencies, so that also a slow phone shows one with millions of pixels soon.
 
 /// Pixels as 0x00RRGGBB, row by row.
@@ -32,7 +32,8 @@ impl Colours {
     }
 }
 
-/// Scales camera frames of one size to another, and turns them if the camera sits sideways.
+/// Scales camera frames of one size to another, and turns them if the camera sits sideways, or
+/// mirrors them for a camera that looks at the user.
 pub struct Scaler {
     from: (usize, usize),
     to: (usize, usize),
@@ -75,6 +76,12 @@ impl Scaler {
             (along(w, to.0, 1, 2, false), along(h, to.1, w, w, false))
         };
         Scaler { from, to, cols, rows, colours: Colours::new() }
+    }
+
+    pub fn mirrored(from: (usize, usize), to: (usize, usize)) -> Scaler {
+        let mut s = Scaler::new(from, to, false);
+        s.cols.reverse();
+        s
     }
 
     /// `nv12`: a frame, the rows of brightness and then half as many of U and V pairs. False
@@ -231,6 +238,169 @@ const ZIGZAG: [u8; 64] = [
     35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55,
     62, 63,
 ];
+
+/// The tables JPEG's standard proposes, in zigzag order: for the brightness and the colours
+const QUANT: [[u8; 64]; 2] = [
+    [
+        16, 11, 12, 14, 12, 10, 16, 14, 13, 14, 18, 17, 16, 19, 24, 40, 26, 24, 22, 22, 24, 49, 35, 37, 29, 40, 58, 51, 61,
+        60, 57, 51, 56, 55, 64, 72, 92, 78, 64, 68, 87, 69, 55, 56, 80, 109, 81, 87, 95, 98, 103, 104, 103, 62, 77, 113, 121,
+        112, 100, 120, 92, 101, 103, 99,
+    ],
+    [
+        17, 18, 18, 24, 21, 24, 47, 26, 26, 47, 99, 66, 56, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99,
+    ],
+];
+/// and its Huffman codes for the brightness, here for the colours too: how many of each length,
+/// then the values
+const DC_COUNTS: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
+const DC_VALUES: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+const AC_COUNTS: [u8; 16] = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125];
+#[rustfmt::skip]
+const AC_VALUES: [u8; 162] = [
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32,
+    0x81, 0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16,
+    0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45,
+    0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94,
+    0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6,
+    0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8,
+    0xd9, 0xda, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa,
+];
+
+/// The cosines for `n` pixels from the lowest `n` of 8 frequencies, 12 bits
+fn cosines(n: usize) -> [[i32; 8]; 8] {
+    let mut basis = [[0i32; 8]; 8];
+    for (x, row) in basis.iter_mut().enumerate().take(n) {
+        for (k, b) in row.iter_mut().enumerate().take(n) {
+            let c = if k == 0 { (0.125f32).sqrt() } else { 0.5 };
+            let angle = (2 * x + 1) as f32 * k as f32 * std::f32::consts::PI / (2 * n) as f32;
+            *b = (c * angle.cos() * 4096.0).round() as i32;
+        }
+    }
+    basis
+}
+
+/// Code and length for each value
+fn codes(counts: &[u8; 16], values: &[u8]) -> [(u32, u32); 256] {
+    let mut out = [(0, 0); 256];
+    let (mut code, mut values) = (0, values.iter());
+    for (len, &n) in (1..).zip(counts) {
+        for &v in values.by_ref().take(n as usize) {
+            out[v as usize] = (code, len);
+            code += 1;
+        }
+        code <<= 1;
+    }
+    out
+}
+
+struct BitsOut {
+    out: Vec<u8>,
+    acc: u32,
+    n: u32,
+}
+
+impl BitsOut {
+    /// At most 16 bits
+    fn put(&mut self, (bits, len): (u32, u32)) {
+        self.acc = self.acc << len | bits;
+        self.n += len;
+        while self.n >= 8 {
+            self.n -= 8;
+            let b = (self.acc >> self.n) as u8;
+            self.out.push(b);
+            if b == 0xff {
+                self.out.push(0);
+            }
+        }
+    }
+
+    /// A value's length with the zeros before it, as a Huffman code, then the value
+    fn value(&mut self, codes: &[(u32, u32); 256], zeros: u32, v: i32) {
+        let len = 32 - v.unsigned_abs().leading_zeros();
+        self.put(codes[(zeros << 4 | len) as usize]);
+        let bits = if v < 0 { v - 1 } else { v } as u32;
+        self.put((bits & ((1 << len) - 1), len));
+    }
+}
+
+/// A JPEG file from a camera frame in NV12, `quality` 1 to 100. None if the frame is too short.
+pub fn nv12_jpeg(nv12: &[u8], (w, h): (usize, usize), quality: u32) -> Option<Vec<u8>> {
+    if w < 2 || h < 2 || w > 0xffff || h > 0xffff || nv12.len() < w * h * 3 / 2 {
+        return None;
+    }
+    let percent = if quality < 50 { 5000 / quality.max(1) } else { 200 - 2 * quality.min(100) };
+    let quants = QUANT.map(|t| t.map(|q| ((q as u32 * percent + 50) / 100).clamp(1, 255) as u8));
+    let mut out = vec![0xff, 0xd8];
+    let mut segment = |marker: u8, parts: &[&[u8]]| {
+        let len = 2 + parts.iter().map(|p| p.len()).sum::<usize>();
+        out.extend([0xff, marker, (len >> 8) as u8, len as u8]);
+        parts.iter().for_each(|p| out.extend_from_slice(p));
+    };
+    segment(0xdb, &[&[0], &quants[0], &[1], &quants[1]]);
+    let size = [8, (h >> 8) as u8, h as u8, (w >> 8) as u8, w as u8, 3];
+    segment(0xc0, &[&size, &[1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]]);
+    segment(0xc4, &[&[0], &DC_COUNTS, &DC_VALUES, &[0x10], &AC_COUNTS, &AC_VALUES]);
+    segment(0xda, &[&[3, 1, 0, 2, 0, 3, 0, 0, 63, 0]]);
+
+    let (dc, ac, basis) = (codes(&DC_COUNTS, &DC_VALUES), codes(&AC_COUNTS, &AC_VALUES), cosines(8));
+    let (luma, colour) = nv12.split_at(w * h);
+    let (cw, ch) = (w / 2, h / 2);
+    let mut bits = BitsOut { out, acc: 0, n: 0 };
+    let mut last = [0; 3];
+    for (my, mx) in (0..h.div_ceil(16)).flat_map(|y| (0..w.div_ceil(16)).map(move |x| (y, x))) {
+        for block in 0..6 {
+            let part = [0, 0, 0, 0, 1, 2][block];
+            // beyond the edges the last row and column go on
+            let pixel = |x: usize, y: usize| match part {
+                0 => {
+                    let (x, y) = (mx * 16 + block % 2 * 8 + x, my * 16 + block / 2 * 8 + y);
+                    luma[y.min(h - 1) * w + x.min(w - 1)]
+                }
+                _ => colour[(my * 8 + y).min(ch - 1) * w + (mx * 8 + x).min(cw - 1) * 2 + part - 1],
+            };
+            let mut t = [0i32; 64];
+            for y in 0..8 {
+                let line: [i32; 8] = std::array::from_fn(|x| pixel(x, y) as i32 - 128);
+                for u in 0..8 {
+                    t[y * 8 + u] = (0..8).map(|x| basis[x][u] * line[x]).sum();
+                }
+            }
+            let quant = &quants[part.min(1)];
+            let value = |k: usize| {
+                let (u, v) = (ZIGZAG[k] as usize % 8, ZIGZAG[k] as usize / 8);
+                let f: i64 = (0..8).map(|y| basis[y][v] as i64 * t[y * 8 + u] as i64).sum();
+                let q = (quant[k] as i64) << 24;
+                ((f + f.signum() * q / 2) / q) as i32
+            };
+            let first = value(0);
+            bits.value(&dc, 0, first - last[part]);
+            last[part] = first;
+            let mut zeros = 0;
+            for v in (1..64).map(value) {
+                if v == 0 {
+                    zeros += 1;
+                    continue;
+                }
+                while zeros > 15 {
+                    bits.put(ac[0xf0]);
+                    zeros -= 16;
+                }
+                bits.value(&ac, zeros, v);
+                zeros = 0;
+            }
+            if zeros > 0 {
+                bits.put(ac[0]);
+            }
+        }
+    }
+    bits.put((0x7f, 7)); // fills the last byte
+    bits.out.extend([0xff, 0xd9]);
+    Some(bits.out)
+}
 
 /// Codes up to this many bits are looked up at once
 const FAST: u32 = 9;
@@ -457,15 +627,7 @@ pub fn jpeg(data: &[u8], width: usize) -> Option<Image> {
         c.stride = across * c.h * n;
         c.plane = vec![0; c.stride * down * c.v * n];
     }
-    // the cosines for n pixels from the lowest n of 8 frequencies, 12 bits
-    let mut basis = [[0i32; 8]; 8];
-    for (x, row) in basis.iter_mut().enumerate().take(n) {
-        for (k, b) in row.iter_mut().enumerate().take(n) {
-            let c = if k == 0 { (0.125f32).sqrt() } else { 0.5 };
-            let angle = (2 * x + 1) as f32 * k as f32 * std::f32::consts::PI / (2 * n) as f32;
-            *b = (c * angle.cos() * 4096.0).round() as i32;
-        }
-    }
+    let basis = cosines(n);
 
     let mut bits = Bits { data, at, acc: 0, n: 0 };
     for mcu in 0..across * down {
@@ -602,6 +764,39 @@ mod tests {
             jpeg(&p, 40);
         }
         assert!(jpeg(b"", 20).is_none());
+    }
+
+    #[test]
+    fn frame_to_photo() {
+        // also sizes that are not whole blocks; some detail, so that all kinds of codes occur
+        for (w, h) in [(176, 144), (128, 96), (50, 38)] {
+            let mut f: Vec<u8> = (0..w * h).map(|i| (40 + i % w + (i / w * 7 % 13) * 5 + (i * i % 17)) as u8).collect();
+            f.extend((0..w * h / 2).map(|i| if i % 2 == 0 { 90 + (i % w / 4) as u8 } else { 170 - (i / w) as u8 }));
+            let d = nv12_jpeg(&f, (w, h), 95).unwrap();
+            let photo = jpeg(&d, w).unwrap();
+            let mut same = Image::default();
+            assert!(Scaler::new((w, h), (w, h), false).nv12(&f, &mut same));
+            assert_eq!((photo.w, photo.h), (w, h));
+            let split = |p: &u32| [p >> 16 & 255, p >> 8 & 255, p & 255];
+            let off: f64 = photo.px.iter().zip(&same.px).flat_map(|(a, b)| {
+                let (a, b) = (split(a), split(b));
+                (0..3).map(move |i| (a[i] as f64 - b[i] as f64).powi(2))
+            }).sum();
+            assert!((off / (w * h * 3) as f64).sqrt() < 4.0, "{w}x{h}: {off}");
+            assert!(nv12_jpeg(&f[1..], (w, h), 95).is_none());
+        }
+        // the hardest case: only black and white pixels, best quality
+        let f: Vec<u8> = (0..32 * 32 * 3 / 2).map(|i: usize| if i.wrapping_mul(2654435761) >> 13 & 1 == 0 { 0 } else { 255 }).collect();
+        assert!(jpeg(&nv12_jpeg(&f, (32, 32), 100).unwrap(), 32).is_some());
+    }
+
+    #[test]
+    fn mirror() {
+        let mut f: Vec<u8> = (0..32 * 24).map(|i| (i % 32 / 8 * 60) as u8).collect();
+        f.resize(32 * 24 * 3 / 2, 128);
+        let mut out = Image::default();
+        assert!(Scaler::mirrored((32, 24), (24, 18)).nv12(&f, &mut out));
+        assert_eq!([2, 9, 14, 21].map(|x| out.px[x] & 255), [180, 120, 60, 0]);
     }
 
     #[test]
