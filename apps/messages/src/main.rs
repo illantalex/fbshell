@@ -27,6 +27,10 @@ const ROWS: usize = 16;
 /// Columns of a message's text
 const WIDTH: usize = 34;
 
+const IS_OFF: &str = "It is off. Its power can be cut now; its own switch brings it back.";
+/// Some boards switch the module on whenever it has power
+const STARTED_AGAIN: &str = "The modem started again. Use the switch on its board.";
+
 /// What the service's status file says
 #[derive(Default)]
 struct Modem {
@@ -36,6 +40,8 @@ struct Modem {
     copied: usize,
     /// of its own battery, 0 if not known
     millivolts: u32,
+    /// it started again by itself after "Switch off"
+    restarted: bool,
 }
 
 impl Modem {
@@ -45,7 +51,7 @@ impl Modem {
         let n = |name| get(name).parse().unwrap_or(0);
         // the file of a service that was killed is still there
         let runs = get("pid").parse().is_ok_and(|p: i32| p > 0 && unsafe { libc::kill(p, 0) } == 0);
-        Modem { state: if runs { get("modem").into() } else { String::new() }, used: n("used"), total: n("total"), copied: n("copied"), millivolts: n("battery_mv") as u32 }
+        Modem { state: if runs { get("modem").into() } else { String::new() }, used: n("used"), total: n("total"), copied: n("copied"), millivolts: n("battery_mv") as u32, restarted: n("restarted") == 1 }
     }
 
     fn full(&self) -> bool {
@@ -258,7 +264,7 @@ fn run_app() -> std::io::Result<()> {
                         _ => {}
                     }
                 }
-                (For::Off, Ok(_)) => note = "It is off. Its power can be cut now; its own switch brings it back.".into(),
+                (For::Off, Ok(_)) => note = IS_OFF.into(),
                 (For::Free, Ok(n)) => note = format!("{n} messages deleted in the modem"),
                 (For::Other, Ok(_)) => {}
                 (_, Err(e)) => note = e,
@@ -480,8 +486,10 @@ fn run_app() -> std::io::Result<()> {
                 if f.toggle(Rect::new(2, 16, 36, 3), if vibrate { "Vibrate: on" } else { "Vibrate: off" }, vibrate) {
                     requests.ask(For::Other, &["option", "vibrate", if vibrate { "0" } else { "1" }]);
                 }
-                for (i, l) in wrap(&note, 36).iter().take(3).enumerate() {
-                    f.label(2, 20 + i as u16, l, t.fg);
+                let again = modem.restarted && (note.is_empty() || note == IS_OFF);
+                let (text, color) = if again { (STARTED_AGAIN, t.bad) } else { (note.as_str(), t.fg) };
+                for (i, l) in wrap(text, 36).iter().take(3).enumerate() {
+                    f.label(2, 20 + i as u16, l, color);
                 }
                 if f.back() {
                     next = Some(Page::List);

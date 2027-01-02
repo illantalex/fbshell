@@ -462,11 +462,17 @@ fn switched_off_by_hand() {
     p.modem().say.push("\r\n+CMTI: \"ME\",1\r\n".into());
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(p.ask("off"), "ok");
-    p.wait("modem=off unread=1");
+    p.wait("modem=off unread=1 restarted=0");
     assert!(p.ask("off").starts_with("error"));
     assert!(p.ask("send\t15555\tx").starts_with("error"));
-    // and on again
-    fs::remove_file(&p.port).unwrap();
+    // on again at once: nobody did that, its board did
+    let _ = fs::remove_file(&p.port);
     plug_in(&p.modem, &p.port);
-    p.wait("modem=ready");
+    p.wait("modem=ready restarted=1");
+    // it loses its power, and gets it back later
+    fs::remove_file(&p.port).unwrap();
+    p.modem().quit = true;
+    p.wait("modem=none restarted=0");
+    plug_in(&p.modem, &p.port);
+    p.wait("modem=ready restarted=0");
 }

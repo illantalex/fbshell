@@ -42,6 +42,8 @@ const SWITCH_OFF: u32 = 3400;
 const READINGS: u32 = 3;
 /// A modem that starts again by itself is switched off so many times
 const OFFS: u32 = 3;
+/// Back on the USB so soon after "Switch off", nobody switched it on: its board did
+const BY_ITSELF: Duration = Duration::from_secs(30);
 
 pub struct Paths {
     pub store: PathBuf,
@@ -139,6 +141,10 @@ pub struct Service {
     battery: Battery,
     /// it was switched off, until it answers again: "low", for its battery, or "off", by the user
     off: Option<&'static str>,
+    /// when the user's "Switch off" had taken it off the USB, until it is back there
+    off_at: Option<Instant>,
+    /// it came back from that by itself
+    restarted: bool,
 }
 
 /// The words between quotes and the numbers of a line like `+CPMS: "SM",0,20,"ME",3,180`
@@ -171,16 +177,17 @@ impl Service {
             w.set(&cut, State::Unknown)?;
         }
         let status = Status { modem: "none", ..Status::default() };
-        Ok(Service { w, paths, port: None, status, memories: Vec::new(), there: HashMap::new(), written: String::new(), battery: Battery::default(), off: None })
+        Ok(Service { w, paths, port: None, status, memories: Vec::new(), there: HashMap::new(), written: String::new(), battery: Battery::default(), off: None, off_at: None, restarted: false })
     }
 
     fn publish(&mut self) {
         let s = &self.status;
         let text = format!(
-            "modem={}\nbattery_mv={}\nunread={}\nused={}\ntotal={}\ncopied={}\npid={}\n",
+            "modem={}\nbattery_mv={}\nrestarted={}\nunread={}\nused={}\ntotal={}\ncopied={}\npid={}\n",
             self.off.filter(|_| s.modem != "ready").unwrap_or(s.modem),
             // rounded, so that this is not written for every millivolt
             self.battery.mv.map_or(0, |mv| (mv + 5) / 10 * 10),
+            (self.restarted && s.modem != "none") as u8,
             self.w.store.unread(),
             s.used,
             s.total,
@@ -217,6 +224,12 @@ impl Service {
     /// Look for a modem that answers, and get it ready
     fn connect(&mut self) {
         let ports = self.paths.ports();
+        if self.status.modem == "none" && !ports.is_empty() {
+            self.restarted = self.off_at.take().is_some_and(|t| t.elapsed() < BY_ITSELF);
+            if self.restarted {
+                eprintln!("switched off, the modem started again by itself");
+            }
+        }
         self.lose("none");
         for p in ports {
             let Ok(port) = Port::open(&p) else { continue };
@@ -486,6 +499,7 @@ impl Service {
             std::thread::sleep(Duration::from_millis(200));
         }
         self.off = Some("off");
+        self.off_at = Some(Instant::now());
         self.status.modem = "none";
         Ok(String::new())
     }
