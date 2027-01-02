@@ -26,6 +26,8 @@ struct Modem {
     surprise: Option<(String, String)>,
     /// to say by itself
     say: Vec<String>,
+    /// of its battery in mV, 0: it does not know AT+CBC
+    battery: u32,
     quit: bool,
 }
 
@@ -53,6 +55,11 @@ impl Modem {
         }
         let body = match c {
             "AT" | "ATE0" | "AT+CMEE=2" | "AT+CMGF=0" | "AT+CNMI=2,1,0,0,0" => String::new(),
+            "AT+CBC" if self.battery > 0 => format!("+CBC: {:.3}V\r\n", self.battery as f32 / 1000.0),
+            "AT+CPOF" => {
+                self.quit = true;
+                String::new()
+            }
             "AT+CPIN?" => "+CPIN: READY\r\n".into(),
             "AT+CPMS?" => format!("+CPMS: \"{read_from}\",0,20,\"ME\",{0},180,\"ME\",{0},180\r\n", self.me.len()),
             "AT+CPMS=\"ME\"" | "AT+CPMS=\"SM\"" => {
@@ -162,6 +169,7 @@ impl Phone {
             .env("FBSHELL_MESSAGES_RUN", &self.dir)
             .env("FBSHELL_MESSAGES_PORT", &self.port)
             .env("FBSHELL_MESSAGES_SEND", "2")
+            .env("FBSHELL_MESSAGES_BATTERY_MS", "100")
             .spawn()
             .unwrap();
         self.child = Some(c);
@@ -387,4 +395,78 @@ fn modem_goes_and_comes() {
     p.modem().store(0, &received("15555", "meanwhile", 1, 0)[0]);
     plug_in(&p.modem, &p.port);
     p.wait("modem=ready unread=1");
+}
+
+#[test]
+fn empty_battery() {
+    let mut p = Phone::new("battery");
+    p.modem().battery = 3504;
+    p.start();
+    p.wait("modem=ready battery_mv=3500");
+    // a moment too low, as while sending
+    p.modem().battery = 3390;
+    p.wait("battery_mv=3390");
+    p.modem().battery = 3420;
+    std::thread::sleep(Duration::from_millis(500));
+    p.wait("modem=ready battery_mv=3420");
+    assert!(!p.modem().log.contains(&"AT+CPOF".to_string()));
+    // too low: off, once, and told so
+    p.modem().battery = 3399;
+    p.wait("modem=low battery_mv=0");
+    let off = |p: &Phone| p.modem().log.iter().filter(|c| *c == "AT+CPOF").count();
+    assert_eq!(off(&p), 1);
+    // it comes back by itself, twice off again, then left alone
+    for n in [2, 3] {
+        let _ = fs::remove_file(&p.port);
+        plug_in(&p.modem, &p.port);
+        let end = Instant::now() + Duration::from_secs(5);
+        while off(&p) < n {
+            assert!(Instant::now() < end, "not off the {n}. time");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let _ = fs::remove_file(&p.port);
+    plug_in(&p.modem, &p.port);
+    p.wait("modem=ready battery_mv=3400");
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(off(&p), 3);
+    // charged, and empty once more
+    p.modem().battery = 3600;
+    p.wait("battery_mv=3600 modem=ready");
+}
+
+#[test]
+fn modem_without_battery() {
+    let mut p = Phone::new("no-battery");
+    p.start();
+    p.wait("modem=ready battery_mv=0");
+    assert!(!p.modem().log.contains(&"AT+CPOF".to_string()));
+}
+
+#[test]
+fn finds_what_was_not_announced() {
+    let mut p = Phone::new("look");
+    p.modem().battery = 3450; // asked for often
+    p.start_with("FBSHELL_MESSAGES_LOOK_MS=1000");
+    p.wait("modem=ready");
+    p.modem().store(0, &received("15555", "quiet", 1, 0)[0]);
+    p.wait("unread=1 used=1");
+    assert!(p.modem().log.iter().filter(|c| *c == "AT+CBC").count() > 3);
+}
+
+#[test]
+fn switched_off_by_hand() {
+    let mut p = Phone::new("off");
+    p.start();
+    p.modem().store(0, &received("15555", "just now", 1, 0)[0]);
+    p.modem().say.push("\r\n+CMTI: \"ME\",1\r\n".into());
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(p.ask("off"), "ok");
+    p.wait("modem=off unread=1");
+    assert!(p.ask("off").starts_with("error"));
+    assert!(p.ask("send\t15555\tx").starts_with("error"));
+    // and on again
+    fs::remove_file(&p.port).unwrap();
+    plug_in(&p.modem, &p.port);
+    p.wait("modem=ready");
 }

@@ -3,6 +3,9 @@
 //! the phone's own storage, and only when told to (the app's "Free the modem's memory", and the
 //! option "keep-empty").
 //!
+//! It also looks after the modem's battery, which nobody else does: a modem with cells of its own
+//! would run until they are damaged. It is switched off when they are nearly empty.
+//!
 //! The app asks over a socket: one line with fields separated by tabs, the answer is one line,
 //! "ok ..." or "error ...".
 
@@ -19,7 +22,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const CONF: &str = "/etc/fbshell/messages.conf";
 const SHORT: Duration = Duration::from_secs(5);
@@ -29,6 +32,16 @@ const LIST: Duration = Duration::from_secs(30);
 const SEND: u64 = 70;
 /// Should a notification get lost
 const LOOK_AGAIN: Duration = Duration::from_secs(600);
+/// How often to ask for the battery's voltage, and when it is nearly empty
+const BATTERY: Duration = Duration::from_secs(300);
+const BATTERY_LOW: Duration = Duration::from_secs(30);
+/// Switched off below this many millivolts: what SIMCom's modules need at least. Lithium cells are
+/// nearly empty then, and not harmed yet
+const SWITCH_OFF: u32 = 3400;
+/// So many readings in a row have to be too low: sending lowers the voltage for a moment
+const READINGS: u32 = 3;
+/// A modem that starts again by itself is switched off so many times
+const OFFS: u32 = 3;
 
 pub struct Paths {
     pub store: PathBuf,
@@ -37,6 +50,33 @@ pub struct Paths {
     pub status: PathBuf,
     port: Option<PathBuf>,
     send: Duration,
+    /// millivolts, 0: never
+    switch_off: u32,
+    battery_low: Duration,
+    look_again: Duration,
+}
+
+/// `name = value` in the configuration
+fn setting<'a>(conf: &'a str, name: &str) -> Option<&'a str> {
+    conf.lines().filter(|l| !l.trim_start().starts_with('#')).filter_map(|l| l.split_once('=')).find(|(n, _)| n.trim() == name).map(|(_, v)| v.trim())
+}
+
+/// "3.4", in volts; what makes no sense for a lithium cell is not taken
+fn switch_off(conf: &str) -> u32 {
+    match setting(conf, "switch_off").and_then(|v| v.parse::<f32>().ok()).map(|v| (v * 1000.0).round() as u32) {
+        Some(mv) if mv == 0 || (3000..=3900).contains(&mv) => mv,
+        _ => SWITCH_OFF,
+    }
+}
+
+/// Millivolts from the answer to AT+CBC: "+CBC: 3.749V", or "+CBC: 0,80,3749" of other modems
+fn millivolts(answer: &str) -> Option<u32> {
+    let value = answer.strip_prefix("+CBC:")?.rsplit(',').next()?.trim();
+    let mv = match value.strip_suffix('V') {
+        Some(v) => (v.parse::<f32>().ok()? * 1000.0).round() as u32,
+        None => value.parse().ok()?,
+    };
+    (2000..=5000).contains(&mv).then_some(mv)
 }
 
 impl Paths {
@@ -44,13 +84,16 @@ impl Paths {
         let env = |name: &str| std::env::var_os(format!("FBSHELL_MESSAGES_{name}")).map(PathBuf::from);
         let run = env("RUN").unwrap_or("/run".into());
         let conf = fs::read_to_string(CONF).unwrap_or_default();
-        let port = conf.lines().filter_map(|l| l.split_once('=')).find(|(n, _)| n.trim() == "port").map(|(_, v)| v.trim().into());
+        let port = setting(&conf, "port").map(PathBuf::from);
         Paths {
             store: env("DIR").unwrap_or("/var/lib/fbshell/messages".into()).join("messages"),
             socket: run.join("fbshell-messages.sock"),
             status: run.join("fbshell-messages"),
             port: env("PORT").or(port),
             send: Duration::from_secs(env("SEND").and_then(|s| s.to_str()?.parse().ok()).unwrap_or(SEND)),
+            switch_off: switch_off(&conf),
+            battery_low: env("BATTERY_MS").and_then(|s| s.to_str()?.parse().ok()).map_or(BATTERY_LOW, Duration::from_millis),
+            look_again: env("LOOK_MS").and_then(|s| s.to_str()?.parse().ok()).map_or(LOOK_AGAIN, Duration::from_millis),
         }
     }
 
@@ -70,6 +113,19 @@ struct Status {
     copied: usize,
 }
 
+/// The modem's battery
+#[derive(Default)]
+struct Battery {
+    /// of the last answer, if it has one
+    mv: Option<u32>,
+    /// readings in a row that were too low; they count on when the modem comes and goes, as it does
+    /// with an empty battery
+    low: u32,
+    /// how often it was switched off for that
+    offs: u32,
+    next: Option<Instant>,
+}
+
 pub struct Service {
     w: Writer,
     paths: Paths,
@@ -80,6 +136,9 @@ pub struct Service {
     /// what is where in the modem: memory and place, and the message's key
     there: HashMap<(String, u32), u64>,
     written: String,
+    battery: Battery,
+    /// it was switched off, until it answers again: "low", for its battery, or "off", by the user
+    off: Option<&'static str>,
 }
 
 /// The words between quotes and the numbers of a line like `+CPMS: "SM",0,20,"ME",3,180`
@@ -112,14 +171,16 @@ impl Service {
             w.set(&cut, State::Unknown)?;
         }
         let status = Status { modem: "none", ..Status::default() };
-        Ok(Service { w, paths, port: None, status, memories: Vec::new(), there: HashMap::new(), written: String::new() })
+        Ok(Service { w, paths, port: None, status, memories: Vec::new(), there: HashMap::new(), written: String::new(), battery: Battery::default(), off: None })
     }
 
     fn publish(&mut self) {
         let s = &self.status;
         let text = format!(
-            "modem={}\nunread={}\nused={}\ntotal={}\ncopied={}\npid={}\n",
-            s.modem,
+            "modem={}\nbattery_mv={}\nunread={}\nused={}\ntotal={}\ncopied={}\npid={}\n",
+            self.off.filter(|_| s.modem != "ready").unwrap_or(s.modem),
+            // rounded, so that this is not written for every millivolt
+            self.battery.mv.map_or(0, |mv| (mv + 5) / 10 * 10),
             self.w.store.unread(),
             s.used,
             s.total,
@@ -140,6 +201,8 @@ impl Service {
         // gone, but its port is still there: try again
         let modem = if modem == "none" && !self.paths.ports().is_empty() { "silent" } else { modem };
         self.there.clear();
+        self.battery.mv = None;
+        self.battery.next = None;
         self.status = Status { modem, ..Status::default() };
     }
 
@@ -160,7 +223,8 @@ impl Service {
             self.port = Some(port);
             // the first one may end a half command of somebody else
             if (0..3).any(|_| self.command("AT", Duration::from_secs(1)).is_ok()) {
-                match self.prepare() {
+                // also without a SIM
+                match self.battery().and_then(|()| self.prepare()) {
                     Ok(()) => return,
                     Err(f) => eprintln!("{}: {}", p.display(), say(f)),
                 }
@@ -171,6 +235,43 @@ impl Service {
             }
             self.lose("silent");
         }
+    }
+
+    /// Ask for the battery's voltage, and switch the modem off when it is too low for a while
+    fn battery(&mut self) -> Result<(), Fault> {
+        let mv = match self.command("AT+CBC", SHORT) {
+            Ok(lines) => lines.iter().find_map(|l| millivolts(l)),
+            Err(Fault::Refused(_)) => None,
+            Err(f) => return Err(f),
+        };
+        let limit = self.paths.switch_off;
+        let b = &mut self.battery;
+        b.mv = mv;
+        let Some(mv) = mv else {
+            b.next = Some(Instant::now() + BATTERY);
+            return Ok(());
+        };
+        b.next = Some(Instant::now() + if mv < limit + 150 { self.paths.battery_low } else { BATTERY });
+        if mv >= limit {
+            b.low = 0;
+            if mv >= limit + 100 {
+                b.offs = 0;
+            }
+            return Ok(());
+        }
+        b.low += 1;
+        if b.low < READINGS || b.offs >= OFFS {
+            return Ok(());
+        }
+        eprintln!("the modem's battery is empty ({mv} mV): switched off");
+        self.command("AT+CPOF", SHORT)?;
+        self.battery.offs += 1;
+        self.off = Some("low");
+        if self.battery.offs == OFFS {
+            eprintln!("it was switched off {OFFS} times: not again until it is charged");
+        }
+        self.lose("none");
+        Err(Fault::Gone)
     }
 
     fn prepare(&mut self) -> Result<(), Fault> {
@@ -196,6 +297,7 @@ impl Service {
         }
         self.copy().map(|n| println!("modem ready, {n} new messages"))?;
         self.status.modem = "ready";
+        self.off = None;
         Ok(())
     }
 
@@ -366,6 +468,28 @@ impl Service {
         Ok(String::new())
     }
 
+    /// Before its power is cut: that can damage what it has stored, says SIMCom
+    fn switch_off(&mut self) -> Result<String, String> {
+        if self.port.is_none() {
+            return Err("the modem does not answer".into());
+        }
+        // what it has said so far is not lost
+        let _ = self.news();
+        self.command("AT+CPOF", SHORT).map_err(say)?;
+        self.lose("none");
+        // it is down when it has left the USB
+        let end = Instant::now() + Duration::from_secs(20);
+        while !self.paths.ports().is_empty() {
+            if Instant::now() > end {
+                return Err("the modem said yes, but it is still on".into());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        self.off = Some("off");
+        self.status.modem = "none";
+        Ok(String::new())
+    }
+
     fn act(&mut self, line: &str) -> Result<String, String> {
         let f: Vec<&str> = line.split('\t').collect();
         let ids = |s: &str| s.split(',').map(|i| i.parse().map_err(|_| "not a message".to_string())).collect::<Result<Vec<u32>, _>>();
@@ -382,6 +506,7 @@ impl Service {
             ["option", name @ ("keep-empty" | "vibrate"), value @ ("0" | "1")] => {
                 self.w.set_option(name, value == "1").map(|_| String::new()).map_err(full)
             }
+            ["off"] => self.switch_off(),
             ["free"] => {
                 // what is there now, not what was there at the last look
                 self.copy().map_err(say)?;
@@ -447,15 +572,28 @@ pub fn run() -> io::Result<()> {
     s.publish();
     s.connect();
     let mut wait = Duration::from_secs(5);
+    let mut looked = Instant::now();
     loop {
+        if s.battery.next.is_some_and(|t| Instant::now() >= t) && s.port.is_some() {
+            if let Err(f) = s.battery() {
+                if s.off.is_none() {
+                    eprintln!("{}", say(f));
+                    s.lose("silent");
+                }
+            }
+        }
         s.publish();
         // without a modem nothing wakes the phone
         let timeout = match s.status.modem {
             _ if s.port.as_ref().is_some_and(|p| !p.news.is_empty()) => 0,
-            "ready" => LOOK_AGAIN.as_millis() as i32,
+            "ready" => s.paths.look_again.saturating_sub(looked.elapsed()).as_millis() as i32 + 1,
             "none" => -1,
             _ => wait.as_millis() as i32,
         };
+        // the next look at the battery, if that is sooner
+        let battery = s.battery.next.filter(|_| s.port.is_some()).map(|t| t.saturating_duration_since(Instant::now()).as_millis() as i32 + 1);
+        let for_battery = battery.is_some_and(|b| timeout < 0 || b < timeout);
+        let timeout = if for_battery { battery.unwrap_or(0) } else { timeout };
         let port = s.port.as_ref().map_or(-1, Port::fd);
         let mut p = [listener.as_raw_fd(), port, dev].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
         let n = unsafe { libc::poll(p.as_mut_ptr(), 3, timeout) };
@@ -477,9 +615,10 @@ pub fn run() -> io::Result<()> {
                 wait = Duration::from_secs(5);
                 s.connect();
             }
-        } else if n == 0 && timeout != 0 {
+        } else if n == 0 && timeout != 0 && !for_battery {
             if s.status.modem == "ready" {
                 s.look();
+                looked = Instant::now();
             } else {
                 s.connect();
                 wait = (wait * 2).min(Duration::from_secs(60));
@@ -490,6 +629,24 @@ pub fn run() -> io::Result<()> {
                 s.serve(c);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voltages() {
+        assert_eq!(millivolts("+CBC: 3.749V"), Some(3749));
+        assert_eq!(millivolts("+CBC: 0,80,3749"), Some(3749));
+        assert_eq!(millivolts("+CBC: 0.000V"), None);
+        assert_eq!(millivolts("+CBC: 0,80"), None);
+        assert_eq!(millivolts("+CPMS: 3"), None);
+        assert_eq!(switch_off(""), 3400);
+        assert_eq!(switch_off("port = /dev/x\nswitch_off = 3.5\n"), 3500);
+        assert_eq!(switch_off("switch_off = 0"), 0);
+        assert_eq!(switch_off("# switch_off = 3.6\nswitch_off = 34"), 3400);
     }
 }
 

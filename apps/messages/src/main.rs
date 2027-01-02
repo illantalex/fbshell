@@ -2,7 +2,8 @@
 //! messages, names. `fbshell-messages service` runs in the background and does the work (see
 //! service.rs), so messages come while the app is closed.
 //!
-//! /etc/fbshell/messages.conf (optional): `port = /dev/ttyUSB1`, if the modem is not found.
+//! /etc/fbshell/messages.conf (optional): `port = /dev/ttyUSB1`, if the modem is not found;
+//! `switch_off = 3.4`, the voltage of the modem's battery below which it is switched off (0: never).
 
 mod pdu;
 mod port;
@@ -33,6 +34,8 @@ struct Modem {
     used: usize,
     total: usize,
     copied: usize,
+    /// of its own battery, 0 if not known
+    millivolts: u32,
 }
 
 impl Modem {
@@ -42,7 +45,7 @@ impl Modem {
         let n = |name| get(name).parse().unwrap_or(0);
         // the file of a service that was killed is still there
         let runs = get("pid").parse().is_ok_and(|p: i32| p > 0 && unsafe { libc::kill(p, 0) } == 0);
-        Modem { state: if runs { get("modem").into() } else { String::new() }, used: n("used"), total: n("total"), copied: n("copied") }
+        Modem { state: if runs { get("modem").into() } else { String::new() }, used: n("used"), total: n("total"), copied: n("copied"), millivolts: n("battery_mv") as u32 }
     }
 
     fn full(&self) -> bool {
@@ -55,6 +58,8 @@ impl Modem {
             "sim" => "The SIM is not ready",
             "silent" => "The modem does not answer",
             "none" => "No modem",
+            "low" => "Modem off: its battery is empty",
+            "off" => "The modem is switched off",
             _ => "The message service is not running",
         }
     }
@@ -132,6 +137,7 @@ fn rows(messages: &[Message]) -> Vec<Row> {
 enum For {
     Send,
     Free,
+    Off,
     Other,
 }
 
@@ -197,6 +203,7 @@ enum Page {
     Delete { number: String, ids: Vec<u32>, text: String },
     Modem,
     Free,
+    Off,
 }
 
 fn size_note(text: &str) -> String {
@@ -251,6 +258,7 @@ fn run_app() -> std::io::Result<()> {
                         _ => {}
                     }
                 }
+                (For::Off, Ok(_)) => note = "It is off. Its power can be cut now; its own switch brings it back.".into(),
                 (For::Free, Ok(n)) => note = format!("{n} messages deleted in the modem"),
                 (For::Other, Ok(_)) => {}
                 (_, Err(e)) => note = e,
@@ -447,14 +455,23 @@ fn run_app() -> std::io::Result<()> {
             Page::Modem => {
                 f.header_with("Modem", "Back");
                 f.label(2, 2, modem.says(), if modem.state == "ready" { t.good } else { t.bad });
+                if modem.millivolts > 0 {
+                    let low = modem.millivolts < 3550;
+                    let text = format!("Its battery: {:.2} V{}", modem.millivolts as f32 / 1000.0, if low { ", charge it" } else { "" });
+                    f.label(2, 3, &text, if low { t.bad } else { t.fg });
+                }
                 if modem.total > 0 {
                     f.label(2, 4, &format!("Its memory: {} of {} messages", modem.used, modem.total), if modem.full() { t.bad } else { t.fg });
                     f.label(2, 5, &format!("{} of them are on the phone", modem.copied), t.fg);
                 }
                 f.label(2, 6, &format!("On the phone: {}", list.iter().map(|c| c.messages.len()).sum::<usize>()), t.fg);
-                let free = if busy == Some(For::Free) { "Deleting..." } else { "Free the modem's memory" };
-                if f.button(Rect::new(2, 8, 36, 3), free) && busy.is_none() && modem.used > 0 {
+                let b = Rect::new(2, 8, 36, 3).columns(2, 2);
+                let on = busy.is_none() && modem.state == "ready";
+                if f.button(b[0], if busy == Some(For::Free) { "Deleting..." } else { "Free memory" }) && on && modem.used > 0 {
                     next = Some(Page::Free);
+                }
+                if f.button(b[1], if busy == Some(For::Off) { "Wait..." } else { "Switch off" }) && on {
+                    next = Some(Page::Off);
                 }
                 let (keep, vibrate) = (store.option("keep-empty", false), store.option("vibrate", true));
                 if f.toggle(Rect::new(2, 12, 36, 3), if keep { "New ones: only on the phone" } else { "New ones: also in the modem" }, keep) {
@@ -468,6 +485,23 @@ fn run_app() -> std::io::Result<()> {
                 }
                 if f.back() {
                     next = Some(Page::List);
+                }
+            }
+            Page::Off => {
+                f.header_with("Switch the modem off", "Back");
+                let text = "Switch the modem off?\n\nNo messages and no mobile internet then, until you switch it on by hand. \
+                            Do this before you cut its power, which could harm it while it runs.";
+                for (i, l) in wrap(text, 36).iter().enumerate() {
+                    f.label(2, 2 + i as u16, l, t.fg);
+                }
+                let b = Rect::new(2, 15, 36, 3).columns(2, 2);
+                if f.button(b[0], "Leave it on") || f.back() {
+                    next = Some(Page::Modem);
+                }
+                if f.button(b[1], "Switch off") {
+                    requests.ask(For::Off, &["off"]);
+                    busy = Some(For::Off);
+                    next = Some(Page::Modem);
                 }
             }
             Page::Free => {
