@@ -12,7 +12,9 @@ libc = "0.2"
 vt100 = "0.15"
 
 [workspace]
-members = ["sdk", "apps/flashlight", "apps/radio", "apps/music", "apps/tracker", "apps/settings", "apps/power", "apps/recorder", "apps/camera", "apps/messages"]
+members = ["sdk", "apps/flashlight", "apps/radio", "apps/music", "apps/tracker", "apps/settings", "apps/power", "apps/recorder", "apps/camera", "apps/messages", "apps/telegram"]
+# a library with more parts than are used here
+exclude = ["vendor"]
 
 [profile.release]
 opt-level = 3

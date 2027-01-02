@@ -1,4 +1,4 @@
-//! Texts for the display's cells.
+//! Texts for the display's cells, and for the lines that an app and its service exchange.
 
 /// Emoji that have a well-known form in letters; others are shown as a box
 const SMILEYS: &[(&str, &str)] = &[
@@ -90,17 +90,26 @@ pub fn when(t: i64) -> String {
     }
 }
 
-/// The file names in what inotify gave
-pub fn watched(mut events: &[u8]) -> Vec<Vec<u8>> {
-    const HEAD: usize = 16;
-    let mut v = Vec::new();
-    while events.len() >= HEAD {
-        let len = u32::from_ne_bytes(events[12..HEAD].try_into().unwrap()) as usize;
-        let Some(name) = events.get(HEAD..HEAD + len) else { break };
-        v.push(name.iter().copied().take_while(|b| *b != 0).collect());
-        events = &events[HEAD + len..];
+/// Tabs separate the fields of a line, and line ends the lines
+pub fn escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r")
+}
+
+pub fn unescape(s: &str) -> String {
+    let (mut out, mut it) = (String::new(), s.chars());
+    while let Some(c) = it.next() {
+        out.push(match c {
+            '\\' => match it.next() {
+                Some('t') => '\t',
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some(c) => c,
+                None => break,
+            },
+            c => c,
+        });
     }
-    v
+    out
 }
 
 #[cfg(test)]

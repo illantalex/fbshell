@@ -241,12 +241,19 @@ fn usb() -> Usb {
     found
 }
 
-/// From the service of fbshell-messages: the unread messages, and whether the modem is full
+/// The unread messages, from the services of fbshell-messages and fbshell-telegram, and whether
+/// the modem is full
 fn messages() -> (Option<u32>, bool) {
-    let text = fs::read_to_string("/run/fbshell-messages").unwrap_or_default();
-    let get = |key| field(&text, key).and_then(|v| v.parse::<u32>().ok());
-    let full = matches!((get("used"), get("total")), (Some(used), Some(total)) if total > 0 && used >= total);
-    (get("unread"), full)
+    let sms = fs::read_to_string("/run/fbshell-messages").unwrap_or_default();
+    let telegram = fs::read_to_string("/run/fbshell-telegram").unwrap_or_default();
+    count(&sms, &telegram)
+}
+
+fn count(sms: &str, telegram: &str) -> (Option<u32>, bool) {
+    let get = |text, key| field(text, key).and_then(|v| v.parse::<u32>().ok());
+    let full = matches!((get(sms, "used"), get(sms, "total")), (Some(used), Some(total)) if total > 0 && used >= total);
+    let unread = [get(sms, "unread"), get(telegram, "unread")];
+    (unread.iter().flatten().copied().reduce(u32::saturating_add), full)
 }
 
 impl Status {
@@ -346,5 +353,18 @@ impl Status {
                 c.text(end - 6 * name.chars().count() as i32, 1, &name, font, FG, None);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count;
+
+    #[test]
+    fn envelope() {
+        assert_eq!(count("", ""), (None, false));
+        assert_eq!(count("unread=2\nused=3\ntotal=50\n", ""), (Some(2), false));
+        assert_eq!(count("unread=2\nused=50\ntotal=50\n", "state=ready\nunread=3\n"), (Some(5), true));
+        assert_eq!(count("", "unread=1\n"), (Some(1), false));
     }
 }

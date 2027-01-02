@@ -9,16 +9,16 @@ mod pdu;
 mod port;
 mod service;
 mod store;
-mod text;
 
+use fbshell_sdk::service::{ask, wake_for};
+use fbshell_sdk::text::{plain, when, wrap};
 use fbshell_sdk::ui::{fit, App, Color, Event, Flow, Frame, Key, Rect, TouchKind, Waker};
-use service::{ask, watch, Paths};
+use service::Paths;
 use std::fs;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 use store::{person, Message, State, Store};
-use text::{plain, when, wrap};
 
 const IN: Color = 0x2b3444;
 const OUT: Color = 0x234a78;
@@ -175,25 +175,11 @@ impl Requests {
 
 /// Wakes the app when the service has written something
 fn watch_files(paths: &Paths, waker: Waker) {
-    for folder in [paths.store.parent(), paths.status.parent()].into_iter().flatten() {
-        let (fd, waker, folder) = (watch(folder, libc::IN_MODIFY | libc::IN_MOVED_TO), waker.clone(), folder.to_path_buf());
+    for file in [&paths.store, &paths.status] {
         // /run is busy: only the service's own files count
-        let wanted = [paths.store.file_name(), paths.status.file_name()].map(|n| n.unwrap().to_os_string().into_encoded_bytes());
-        thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            loop {
-                let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                if fd < 0 || unsafe { libc::poll(&mut p, 1, -1) } < 0 {
-                    eprintln!("cannot watch {}", folder.display());
-                    return;
-                }
-                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) }.max(0) as usize;
-                let names = text::watched(&buf[..n]);
-                if names.iter().any(|n| wanted.iter().any(|w| w == n)) {
-                    waker.wake();
-                }
-            }
-        });
+        let (Some(folder), Some(name)) = (file.parent(), file.file_name()) else { continue };
+        let name = name.as_encoded_bytes().to_vec();
+        wake_for(folder, move |n| n == name, waker.clone());
     }
 }
 

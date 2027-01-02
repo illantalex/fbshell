@@ -1,0 +1,14 @@
+[package]
+name = "fbshell-telegram"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+fbshell-sdk = { path = "../../sdk" }
+libc = "0.2"
+grammers-client = { path = "../../vendor/grammers-client", default-features = false }
+grammers-mtsender = { path = "../../vendor/grammers-mtsender" }
+grammers-session = { path = "../../vendor/grammers-session", default-features = false }
+grammers-tl-types = { path = "../../vendor/grammers-tl-types" }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "io-util", "macros"] }

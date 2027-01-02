@@ -11,6 +11,7 @@
 //!   O option value
 
 use crate::pdu::Part;
+use fbshell_sdk::text::{escape, unescape};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -95,27 +96,6 @@ pub fn person(number: &str) -> &str {
     } else {
         number
     }
-}
-
-pub fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r")
-}
-
-pub fn unescape(s: &str) -> String {
-    let (mut out, mut it) = (String::new(), s.chars());
-    while let Some(c) = it.next() {
-        out.push(match c {
-            '\\' => match it.next() {
-                Some('t') => '\t',
-                Some('n') => '\n',
-                Some('r') => '\r',
-                Some(c) => c,
-                None => break,
-            },
-            c => c,
-        });
-    }
-    out
 }
 
 impl Entry {

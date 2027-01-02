@@ -11,14 +11,13 @@
 
 use crate::pdu;
 use crate::port::{candidates, Fault, Port};
-use crate::store::{escape, key, unescape, Entry, State, Writer};
-use fbshell_sdk::device::sysfs::Brightness;
+use crate::store::{key, Entry, State, Writer};
+use fbshell_sdk::service::{vibrate, watch};
+use fbshell_sdk::text::unescape;
 use std::collections::HashMap;
-use std::ffi::CString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -552,27 +551,6 @@ impl Service {
     }
 }
 
-fn vibrate() {
-    if let Some(v) = Brightness::led(&["vibrator"]) {
-        std::thread::spawn(move || {
-            if v.set(1).is_ok() {
-                std::thread::sleep(Duration::from_secs(1));
-                let _ = v.set(0);
-            }
-        });
-    }
-}
-
-/// A file descriptor that is readable when something happened in this folder
-pub fn watch(folder: &Path, what: u32) -> i32 {
-    let name = CString::new(folder.as_os_str().as_bytes()).unwrap_or_default();
-    unsafe {
-        let fd = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
-        libc::inotify_add_watch(fd, name.as_ptr(), what);
-        fd
-    }
-}
-
 pub fn run() -> io::Result<()> {
     let paths = Paths::new();
     if UnixStream::connect(&paths.socket).is_ok() {
@@ -661,20 +639,5 @@ mod tests {
         assert_eq!(switch_off("port = /dev/x\nswitch_off = 3.5\n"), 3500);
         assert_eq!(switch_off("switch_off = 0"), 0);
         assert_eq!(switch_off("# switch_off = 3.6\nswitch_off = 34"), 3400);
-    }
-}
-
-/// The app's side: a request, and the answer without its "ok"
-pub fn ask(socket: &Path, request: &[&str]) -> Result<String, String> {
-    let mut c = UnixStream::connect(socket).map_err(|_| "the message service is not running".to_string())?;
-    // tabs and line ends in the fields would break the line
-    let line = request.iter().map(|f| escape(f)).collect::<Vec<_>>().join("\t") + "\n";
-    c.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
-    let mut answer = String::new();
-    c.read_to_string(&mut answer).map_err(|e| e.to_string())?;
-    match answer.trim_end().split_once(' ').unwrap_or((answer.trim_end(), "")) {
-        ("ok", s) => Ok(s.into()),
-        ("error", s) => Err(s.into()),
-        _ => Err("the message service ended".into()),
     }
 }

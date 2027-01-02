@@ -10,7 +10,8 @@
 //!   ALSA mixer, WAV and Opus recording, V4L2 FM tuner and camera, Wi-Fi through wpa_supplicant, time zone,
 //!   power and kexec, Bluetooth headphones);
 //! - [`picture`], [`image`]: pictures over the cells (a viewfinder), camera frames and photos;
-//! - [`player`]: a whole player app around a program that plays.
+//! - [`player`]: a whole player app around a program that plays;
+//! - [`service`], [`text`]: an app with a service in the background, and texts for the cells.
 //!
 //! Add the app to fbshell's launcher.conf (`My app = /usr/local/bin/my-app`).
 
@@ -18,4 +19,6 @@ pub mod device;
 pub mod image;
 pub mod picture;
 pub mod player;
+pub mod service;
+pub mod text;
 pub mod ui;
